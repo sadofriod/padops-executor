@@ -1,7 +1,8 @@
-# iPad Exec Server
+# ipad-execd — the open-source server executor behind [PadOps](https://ashesborn.cloud/padops/)
 
-`ipad-execd` is the Linux server-side execution component for the iPad Agent
-product. It accepts a framed JSON-RPC protocol over standard input/output,
+`ipad-execd` is the Linux server-side executor of PadOps: you approve a script on
+your iPad, the iPad signs the script hash with a Secure Enclave key, and this
+binary on your server runs that script only after verifying the signature itself. It accepts a framed JSON-RPC protocol over standard input/output,
 checks signed client approvals and policy, and starts commands inside the
 available Linux sandbox. The iOS application is distributed separately and is
 not part of this repository.

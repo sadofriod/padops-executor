@@ -1,0 +1,52 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test-and-build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+          components: rustfmt
+      - name: Install musl tools
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Test workspace
+        run: cargo test --workspace
+      - name: Build release binary
+        run: cargo build --release --target x86_64-unknown-linux-musl
+      - name: Prepare checksum and artifact
+        id: artifact
+        shell: bash
+        run: |
+          mkdir -p dist
+          cp target/x86_64-unknown-linux-musl/release/ipad-execd dist/ipad-execd-x86_64-unknown-linux-musl
+          cd dist
+          sha256sum ipad-execd-x86_64-unknown-linux-musl > ipad-execd-x86_64-unknown-linux-musl.sha256
+          bytes=$(wc -c < ipad-execd-x86_64-unknown-linux-musl | tr -d ' ')
+          hash=$(cut -d ' ' -f 1 ipad-execd-x86_64-unknown-linux-musl.sha256)
+          {
+            echo '### Release artifact'
+            echo "- Bytes: ${bytes}"
+            echo "- SHA-256: \`${hash}\`"
+            echo ''
+            echo '```text'
+            cat ipad-execd-x86_64-unknown-linux-musl.sha256
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ipad-execd-x86_64-unknown-linux-musl
+          path: |
+            dist/ipad-execd-x86_64-unknown-linux-musl
+            dist/ipad-execd-x86_64-unknown-linux-musl.sha256
+          if-no-files-found: error

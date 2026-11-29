@@ -1,0 +1,15 @@
+[package]
+name = "ipad-sandbox"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+thiserror = "2"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+caps = "0.5"
+landlock = "0.4"
+libc = "0.2"
+nix = { version = "0.32", features = ["process", "resource", "sched", "user", "signal"] }
+seccompiler = "0.5"
+syscalls = "0.8"

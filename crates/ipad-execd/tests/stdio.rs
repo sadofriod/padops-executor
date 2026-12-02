@@ -675,7 +675,10 @@ fn hello_reports_probe_and_allowlisted_result_precedes_output() {
         ipad_sandbox::SandboxLevel::L3 => 3,
     };
     assert_eq!(hello["result"]["sandbox_level"], expected_level);
-    assert_eq!(hello["result"]["capabilities"]["ro_tools"], json!(["cat"]));
+    let capabilities = &hello["result"]["capabilities"];
+    assert_eq!(capabilities["ro_tools"], json!(["cat"]));
+    assert_eq!(capabilities["network_deny"], true);
+    assert_eq!(capabilities["exec_timeout"], true);
     let audit_records: Vec<Value> = fs::read_to_string(daemon.state.join("audit.jsonl"))
         .unwrap()
         .lines()

@@ -64,6 +64,12 @@ pub struct Capabilities {
     pub userns: bool,
     /// Read-only tool names.
     pub ro_tools: Vec<String>,
+    /// Whether the daemon supports denying network access.
+    #[serde(default)]
+    pub network_deny: bool,
+    /// Whether the daemon supports execution timeouts.
+    #[serde(default)]
+    pub exec_timeout: bool,
 }
 
 /// Client hello parameters.

@@ -6,7 +6,6 @@ work_created=no
 backup=
 version_dir=
 config_path=
-config_backup=
 auth_path=
 auth_backup=
 current_path=
@@ -23,11 +22,8 @@ json_escape() {
 fail() {
     failure_stage=$1
     failure_message=$2
-    if [ -n "$config_path" ]; then
-        if [ "$config_installed" = yes ]; then rm -f "$config_path"; fi
-        if [ -n "$config_backup" ] && [ -e "$config_backup" ]; then
-            mv "$config_backup" "$config_path"
-        fi
+    if [ "$config_installed" = yes ]; then
+        rm -f "$config_path"
     fi
     if [ -n "$auth_path" ]; then
         if [ "$auth_installed" = yes ]; then rm -f "$auth_path"; fi
@@ -208,14 +204,12 @@ if ! mv "$binary" "$version_dir/ipad-execd"; then
 fi
 
 config_path=$install_home/config.toml
-config_backup=$work/old-config.toml
-if [ -e "$config_path" ] && ! mv "$config_path" "$config_backup"; then
-    fail "$stage" 'could not preserve existing config.toml'
+if [ ! -e "$config_path" ] && [ ! -L "$config_path" ]; then
+    if ! mv "$work/config.toml" "$config_path"; then
+        fail "$stage" 'could not install config.toml'
+    fi
+    config_installed=yes
 fi
-if ! mv "$work/config.toml" "$config_path"; then
-    fail "$stage" 'could not install config.toml'
-fi
-config_installed=yes
 auth_path=$install_home/authorized_clients.toml
 auth_backup=$work/old-authorized_clients.toml
 if [ -e "$auth_path" ] && ! mv "$auth_path" "$auth_backup"; then
@@ -242,13 +236,14 @@ if ! mv "$current_tmp" "$current_path"; then
 fi
 current_installed=yes
 
+"$install_home/bin/current/ipad-execd" schedule repair --home "$install_home" >/dev/null 2>&1 || true
+
 if [ -d "$backup" ]; then
     rm -rf "$backup"
 fi
 if [ -e "$current_backup" ]; then
     rm -f "$current_backup"
 fi
-config_backup=
 auth_backup=
 version_dir=
 backup=

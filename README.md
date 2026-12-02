@@ -76,7 +76,8 @@ cat ipad-execd | sh installer/install.sh \
 
 Use the corresponding binary artifact for the server architecture. The
 installer checks the ELF architecture and invokes `ipad-execd init` before
-replacing the active binary/configuration. Protect the home directory and
+switching `bin/current`. Reinstalling preserves the existing `config.toml`
+byte-for-byte and replaces `authorized_clients.toml`. Protect the home directory and
 authorized-client configuration as credentials. The installer requires
 `HOME` to exist; `--home` can select another directory inside `HOME`.
 
@@ -112,6 +113,20 @@ commands. To revoke configured client approvals, use:
 ```sh
 ipad-execd revoke --config "$HOME/.ipad-execd/config.toml"
 ```
+
+## Repair scheduled commands after an upgrade
+
+Cron entries and systemd units use `bin/current/ipad-execd` so they follow
+executor upgrades. After switching `bin/current`, the installer makes a
+best-effort repair of enabled schedules created by older executors. To rerun
+the repair and see its result:
+
+```sh
+"$HOME/.ipad-execd/bin/current/ipad-execd" schedule repair --home "$HOME/.ipad-execd"
+```
+
+`--home` defaults to `$HOME/.ipad-execd`. The command prints one JSON line
+with `repaired` and `failed` counts and exits non-zero if any repair failed.
 
 ## Audit log and offline verification
 

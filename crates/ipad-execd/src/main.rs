@@ -3090,6 +3090,8 @@ fn handle_request(app: &App, request: RpcRequest) -> Result<(), ExecdError> {
                     seccomp: caps.seccomp,
                     userns: caps.userns,
                     ro_tools: app.config.ro_tools.clone(),
+                    network_deny: true,
+                    exec_timeout: true,
                 },
             };
             response(app, request.id, Some(result_value(hello)?), None)
@@ -3378,7 +3380,7 @@ fn read_meta_from_root(root: &Path, session_id: Uuid) -> Option<SessionMeta> {
 }
 
 fn usage() {
-    eprintln!("usage: ipad-execd --stdio [--config PATH] | init --pubkey BASE64 --device-id ID --config PATH [--ro-script PATH] | revoke --config PATH | audit verify --audit PATH | run-schedule --id <id> [--home DIR] | --version");
+    eprintln!("usage: ipad-execd --stdio [--config PATH] | init --pubkey BASE64 --device-id ID --config PATH [--ro-script PATH] | revoke --config PATH | audit verify --audit PATH | run-schedule --id <id> [--home DIR] | schedule repair [--home DIR] | --version");
 }
 
 fn audit_verify(path: &Path) -> Result<bool, ExecdError> {
@@ -3430,6 +3432,28 @@ fn run_cli() -> Result<(), ExecdError> {
                 .map(PathBuf::from)
                 .unwrap_or_else(|| home_dir().join(".ipad-execd"));
             run_schedule_cli(&id, &home)
+        }
+        Some("schedule") if args.get(1).map(String::as_str) == Some("repair") => {
+            let home = match &args[2..] {
+                [] => home_dir().join(".ipad-execd"),
+                [flag, dir] if flag == "--home" && !dir.starts_with('-') => PathBuf::from(dir),
+                _ => {
+                    return Err(ExecdError::Config(
+                        "usage: ipad-execd schedule repair [--home DIR]".into(),
+                    ))
+                }
+            };
+            let (repaired, failed) = std::env::current_exe()
+                .and_then(|exe| schedule::repair_schedules(&home, &exe))
+                .unwrap_or_else(|error| {
+                    eprintln!("schedule repair: {error}");
+                    (0, 1)
+                });
+            println!("{{\"ok\":true,\"repaired\":{repaired},\"failed\":{failed}}}");
+            if failed > 0 {
+                std::process::exit(1);
+            }
+            Ok(())
         }
         Some("audit") if args.get(1).map(String::as_str) == Some("verify") => {
             let path = args

@@ -170,3 +170,42 @@ fn bootstrap_truncated_binary_fails_without_current_pointer() {
     assert!(!root.join("home/.ipad-execd/bin/current").exists());
     let _ = fs::remove_dir_all(root);
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn bootstrap_reinstall_preserves_config_and_replaces_binary() {
+    let root = temp_dir("bootstrap-reinstall");
+    let binary = fs::read(exec_binary()).expect("read built execd");
+    let first = install(&root, &binary);
+    assert!(
+        first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stdout)
+    );
+
+    let home = root.join("home/.ipad-execd");
+    let config = home.join("config.toml");
+    let initial = fs::read_to_string(&config).expect("first install creates config.toml");
+    let customized = initial.replacen("[sandbox]\n", "[sandbox]\n# local sandbox settings\n", 1);
+    assert_ne!(customized, initial, "expected a sandbox section");
+    fs::write(&config, &customized).unwrap();
+
+    let executable = home.join("bin/current/ipad-execd");
+    fs::write(&executable, b"old binary").unwrap();
+    let auth = home.join("authorized_clients.toml");
+    let expected_auth = fs::read(&auth).unwrap();
+    fs::write(&auth, b"authorized_clients = []\n").unwrap();
+
+    let second = install(&root, &binary);
+    assert!(
+        second.status.success(),
+        "{}",
+        String::from_utf8_lossy(&second.stdout)
+    );
+    let report: Value = serde_json::from_slice(&second.stdout).expect("installer JSON");
+    assert_eq!(report["ok"], true);
+    assert_eq!(fs::read(config).unwrap(), customized.as_bytes());
+    assert_eq!(fs::read(executable).unwrap(), binary);
+    assert_eq!(fs::read(auth).unwrap(), expected_auth);
+    let _ = fs::remove_dir_all(root);
+}

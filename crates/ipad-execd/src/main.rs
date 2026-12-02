@@ -4,7 +4,7 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use ipad_policy::{AuditChain, Decision as PolicyDecision, PolicyConfig};
@@ -12,7 +12,7 @@ use ipad_proto::{
     decode_frame_body, encode_frame, ApprovalDecision, ApprovalRequest as ProtoApprovalRequest,
     ApprovalResponse, Capabilities, Decision, ExecMode, ExecStartResult, Frame, HelloOk, RpcError,
     RpcRequest, RpcResponse, SessionAttach, Stream, E_APPROVAL_TIMEOUT, E_BUSY, E_INTERNAL,
-    E_POLICY_DENIED, E_SIG, E_VERSION,
+    E_POLICY_DENIED, E_SESSION_NOT_FOUND, E_SIG, E_VERSION,
 };
 use ipad_sandbox::{NetworkPolicy, SandboxConfig};
 use nix::sys::signal::{kill, Signal};
@@ -178,8 +178,18 @@ impl Default for PolicyConfigSerde {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum SandboxNetwork {
+    #[default]
+    Deny,
+    Allow,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 struct SandboxConfigSerde {
+    #[serde(default)]
+    network: SandboxNetwork,
     #[serde(default)]
     writable: Vec<PathBuf>,
     #[serde(default = "default_timeout")]
@@ -190,6 +200,7 @@ impl Default for SandboxConfigSerde {
     fn default() -> Self {
         Self {
             writable: Vec::new(),
+            network: SandboxNetwork::default(),
             timeout_ms: default_timeout(),
         }
     }
@@ -205,6 +216,8 @@ struct ClientKey {
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 struct Pending {
+    #[serde(default)]
+    timeout_ms: u64,
     request: ProtoApprovalRequest,
     script: Vec<u8>,
     cwd: String,
@@ -1113,6 +1126,7 @@ fn exec_start(app: &App, id: u64, req: ExecStartRequest) -> Result<(), ExecdErro
                 expires_at,
             };
             let pending = Pending {
+                timeout_ms: req.timeout_ms,
                 request,
                 script,
                 cwd: req.cwd,
@@ -1407,7 +1421,7 @@ fn approval_response(app: &App, id: u64, resp: ApprovalResponse) -> Result<(), E
         run_id,
         pending.script,
         pending.cwd,
-        app.config.sandbox.timeout_ms,
+        pending.timeout_ms,
         pending.pty,
         Some(resp.approval_id.clone()),
         pending.request.escalation,
@@ -1497,6 +1511,7 @@ fn schedule_create(app: &App, id: u64, params: Value) -> Result<(), ExecdError> 
     };
     let pending = Pending {
         request: approval.clone(),
+        timeout_ms: 0,
         script,
         cwd: req.cwd,
         mode: ExecMode::Script,
@@ -1873,7 +1888,12 @@ fn run_schedule_cli(id: &str, home: &Path) -> Result<(), ExecdError> {
         None,
         &record.escalation,
     );
-    let (code, duration, output_truncated) = result?;
+    let ExecutionOutcome {
+        code,
+        duration,
+        output_truncated,
+        ..
+    } = result?;
     let stdout = tail_file(
         &stream_log_path(&run_app, session_id, Stream::Stdout as u8),
         65536,
@@ -1904,6 +1924,10 @@ fn run_schedule_cli(id: &str, home: &Path) -> Result<(), ExecdError> {
         "schedule_run",
         json!({"schedule_id":id,"approval_id":record.approval.approval_id,"code":code,"duration_ms":duration}),
     )?;
+    println!(
+        "{}",
+        json!({"ok":true,"schedule_id":id,"exit_code":code,"duration_ms":duration})
+    );
     Ok(())
 }
 
@@ -1955,7 +1979,7 @@ fn build_silent_app(home: &Path, audit: AuditChain) -> Result<App, ExecdError> {
         exits: Arc::new(Mutex::new(HashMap::new())),
         ptys: Arc::new(Mutex::new(HashMap::new())),
         sessions_root,
-        output: Arc::new(Mutex::new(Box::new(io::stdout()))),
+        output: Arc::new(Mutex::new(Box::new(io::sink()))),
         registrar: Arc::new(SystemSchedulerRegistrar),
         silent: true,
     })
@@ -2027,7 +2051,12 @@ fn run_session(
             &escalation,
         );
         match result {
-            Ok((code, duration, output_truncated)) => {
+            Ok(ExecutionOutcome {
+                code,
+                duration,
+                output_truncated,
+                timed_out,
+            }) => {
                 let buffers = app.buffers.lock().ok();
                 let meta = read_meta(&app, session_id);
                 let truncated = !meta.as_ref().is_some_and(|meta| meta.detachable)
@@ -2069,7 +2098,7 @@ fn run_session(
                 } else {
                     last_seq
                 };
-                let exit = json!({"session_id":session_id,"code":code,"last_seq":last_seq,"stdout_offset":stdout_offset,"stderr_offset":stderr_offset,"duration_ms":duration,"sandbox_denied":[],"truncated":output_truncated || truncated || (!meta.as_ref().is_some_and(|meta| meta.detachable) && spill_present),"detachable":meta.as_ref().is_some_and(|meta| meta.detachable),"pty":meta.as_ref().is_some_and(|meta| meta.pty)});
+                let exit = json!({"session_id":session_id,"code":code,"timed_out":timed_out,"last_seq":last_seq,"stdout_offset":stdout_offset,"stderr_offset":stderr_offset,"duration_ms":duration,"sandbox_denied":[],"truncated":output_truncated || truncated || (!meta.as_ref().is_some_and(|meta| meta.detachable) && spill_present),"detachable":meta.as_ref().is_some_and(|meta| meta.detachable),"pty":meta.as_ref().is_some_and(|meta| meta.pty)});
                 let mut exit = exit;
                 if let Some(object) = exit.as_object_mut() {
                     object.insert("ended_at".into(), Value::from(now()));
@@ -2090,6 +2119,7 @@ fn run_session(
                     &json!({"jsonrpc":"2.0","method":"exec.exit","params":exit}),
                 )
                 .unwrap_or_default();
+                finish_active(&app, session_id);
                 if let Err(error) = write_frame(&app, &Frame::Control { text: exit_text }) {
                     log_warn!("failed to send exit frame: {error}");
                 }
@@ -2097,11 +2127,12 @@ fn run_session(
             Err(error) => {
                 log_warn!("execution failed: {error}");
                 let meta = read_meta(&app, session_id);
-                let exit = json!({"session_id":session_id,"code":127,"reason":error.to_string(),"last_seq":0,"duration_ms":0,"sandbox_denied":[],"truncated":false,"detachable":meta.as_ref().is_some_and(|meta| meta.detachable),"pty":meta.as_ref().is_some_and(|meta| meta.pty),"ended_at":now()});
+                let exit = json!({"session_id":session_id,"code":127,"timed_out":false,"reason":error.to_string(),"last_seq":0,"duration_ms":0,"sandbox_denied":[],"truncated":false,"detachable":meta.as_ref().is_some_and(|meta| meta.detachable),"pty":meta.as_ref().is_some_and(|meta| meta.pty),"ended_at":now()});
                 let _ = fs::write(
                     session_dir(&app, session_id).join("exit.json"),
                     serde_json::to_vec(&exit).unwrap_or_default(),
                 );
+                finish_active(&app, session_id);
                 let _ = write_notification(&app, "exec.exit", exit);
                 let _ = audit_write(
                     &app,
@@ -2121,8 +2152,59 @@ fn run_session(
                 log_warn!("failed to persist completed approval {approval_id}: {error}");
             }
         }
-        finish_active(&app, session_id);
     });
+}
+
+struct ExecutionOutcome {
+    code: i32,
+    duration: u64,
+    output_truncated: bool,
+    timed_out: bool,
+}
+
+fn wait_with_deadline(
+    child: &mut ipad_sandbox::SandboxChild,
+    deadline: Instant,
+) -> io::Result<(std::process::ExitStatus, bool)> {
+    let pid = child.id() as i32;
+    let group = Pid::from_raw(-pid);
+    let poll = Duration::from_millis(15);
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok((status, false));
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        std::thread::sleep(remaining.min(poll));
+    }
+    if kill(group, Signal::SIGTERM) == Err(nix::errno::Errno::ESRCH) {
+        // A very short deadline can expire before the child calls setsid.
+        let _ = kill(Pid::from_raw(pid), Signal::SIGTERM);
+    }
+    let grace = Instant::now() + Duration::from_secs(2);
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        let remaining = grace.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            let _ = kill(group, Signal::SIGKILL);
+            return Ok((child.wait()?, true));
+        }
+        std::thread::sleep(remaining.min(poll));
+    };
+    // Descendants that ignored SIGTERM can outlive the leader.
+    while kill(group, None).is_ok() {
+        let remaining = grace.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            let _ = kill(group, Signal::SIGKILL);
+            break;
+        }
+        std::thread::sleep(remaining.min(poll));
+    }
+    Ok((status, true))
 }
 
 fn execute_blocking(
@@ -2130,12 +2212,18 @@ fn execute_blocking(
     session_id: Uuid,
     script: &[u8],
     cwd: &str,
-    _timeout_ms: u64,
+    timeout_ms: u64,
     pty: Option<PtyRequest>,
     escalation: &[String],
-) -> Result<(i32, u64, bool), ExecdError> {
+) -> Result<ExecutionOutcome, ExecdError> {
+    let timeout_ms = if timeout_ms == 0 {
+        app.config.sandbox.timeout_ms
+    } else {
+        timeout_ms
+    }
+    .min(86_400_000);
     let bash = resolve_bash().map_err(|error| ExecdError::Config(error.to_string()))?;
-    let start = std::time::Instant::now();
+    let start = Instant::now();
     let output_dir = session_dir(app, session_id);
     fs::create_dir_all(&output_dir)?;
     let mut writable = app.config.sandbox.writable.clone();
@@ -2230,7 +2318,10 @@ fn execute_blocking(
     };
     let cfg = SandboxConfig {
         writable,
-        network: NetworkPolicy::Allow,
+        network: match app.config.sandbox.network {
+            SandboxNetwork::Deny => NetworkPolicy::Deny,
+            SandboxNetwork::Allow => NetworkPolicy::Allow,
+        },
         preserve_uid: escalation.iter().any(|value| value == "root"),
         ..SandboxConfig::default()
     };
@@ -2242,6 +2333,26 @@ fn execute_blocking(
     } else {
         (stdout_file, stderr_file)
     };
+    let path = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into());
+    let spawn = ipad_sandbox::spawn_with_io_new_session(
+        &cfg,
+        &args,
+        &[("PATH".into(), path)],
+        script,
+        stdout_file,
+        stderr_file,
+    );
+    let mut child = spawn.map_err(|error| {
+        if let Ok(mut ptys) = app.ptys.lock() {
+            ptys.remove(&session_id);
+        }
+        ExecdError::Config(error.to_string())
+    })?;
+    let pid = child.id() as i32;
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    if pty.is_none() {
+        set_session_pgid(app, session_id, pid, 0, 0);
+    }
     let complete = Arc::new(AtomicBool::new(false));
     let reader_thread = pty_reader
         .map(|mut reader| {
@@ -2272,9 +2383,6 @@ fn execute_blocking(
             let pidfile = output_dir.join("pgid");
             let stdout = stream_log_path(&app, session_id, Stream::Stdout as u8);
             let stderr = stream_log_path(&app, session_id, Stream::Stderr as u8);
-            for path in [&stdout, &stderr] {
-                let _ = fs::File::create(path);
-            }
             Some(std::thread::spawn(move || {
                 let stdout_base = read_meta(&app, session_id)
                     .map(|meta| meta.stdout_base)
@@ -2414,25 +2522,7 @@ fn execute_blocking(
                 }
             }))
         });
-    let spawn = if pty.is_none() {
-        ipad_sandbox::spawn_with_io_new_session
-    } else {
-        ipad_sandbox::spawn_with_io
-    };
-    let path = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into());
-    let mut child = spawn(
-        &cfg,
-        &args,
-        &[("PATH".into(), path)],
-        script,
-        stdout_file,
-        stderr_file,
-    )
-    .map_err(|error| ExecdError::Config(error.to_string()))?;
-    if pty.is_none() {
-        set_session_pgid(app, session_id, child.id() as i32, 0, 0);
-    }
-    let status = child.wait()?;
+    let result = wait_with_deadline(&mut child, deadline);
     complete.store(true, Ordering::Release);
     if let Ok(mut ptys) = app.ptys.lock() {
         ptys.remove(&session_id);
@@ -2440,11 +2530,21 @@ fn execute_blocking(
     let output_truncated = reader_thread
         .and_then(|thread| thread.join().ok())
         .is_some_and(|drained| !drained);
-    Ok((
-        status.code().unwrap_or(128),
-        start.elapsed().as_millis() as u64,
+    let (status, timed_out) = result?;
+    let code = status.code().unwrap_or(128);
+    if timed_out {
+        audit_write(
+            app,
+            "exec_timeout",
+            json!({"session_id":session_id,"timeout_ms":timeout_ms}),
+        )?;
+    }
+    Ok(ExecutionOutcome {
+        code: if timed_out { 124 } else { code },
+        duration: start.elapsed().as_millis() as u64,
         output_truncated,
-    ))
+        timed_out,
+    })
 }
 
 fn session_dir(app: &App, session_id: Uuid) -> PathBuf {
@@ -2589,6 +2689,9 @@ fn emit_detached_chunk_at(
     seq: u64,
     payload: &[u8],
 ) -> u64 {
+    if app.silent {
+        return seq.saturating_add(payload.len() as u64);
+    }
     let encoded = match encode_frame(&Frame::Output {
         session_id,
         stream,
@@ -2806,12 +2909,14 @@ fn replay_log_files(
 }
 
 fn attach(app: &App, request: &RpcRequest, params: SessionAttach) -> Result<(), ExecdError> {
+    let Some(meta) = read_meta(app, params.session_id) else {
+        return error(app, request.id, E_SESSION_NOT_FOUND, "session not found");
+    };
     let mut output = app
         .output
         .lock()
         .map_err(|_| ExecdError::Config("stdout lock poisoned".into()))?;
-    let meta = read_meta(app, params.session_id);
-    let (records, gaps) = if meta.as_ref().is_some_and(|meta| meta.detachable) {
+    let (records, gaps) = if meta.detachable {
         replay_log_files(
             app,
             params.session_id,
@@ -2845,7 +2950,7 @@ fn attach(app: &App, request: &RpcRequest, params: SessionAttach) -> Result<(), 
             &record.payload,
         )?;
     }
-    if meta.as_ref().is_some_and(|meta| meta.detachable) {
+    if meta.detachable {
         let current_stdout = fs::metadata(stream_log_path(
             app,
             params.session_id,
@@ -2853,7 +2958,7 @@ fn attach(app: &App, request: &RpcRequest, params: SessionAttach) -> Result<(), 
         ))
         .map(|metadata| metadata.len())
         .unwrap_or(0)
-        .saturating_add(meta.as_ref().map(|meta| meta.stdout_base).unwrap_or(0));
+        .saturating_add(meta.stdout_base);
         let current_stderr = fs::metadata(stream_log_path(
             app,
             params.session_id,
@@ -2861,7 +2966,7 @@ fn attach(app: &App, request: &RpcRequest, params: SessionAttach) -> Result<(), 
         ))
         .map(|metadata| metadata.len())
         .unwrap_or(0)
-        .saturating_add(meta.as_ref().map(|meta| meta.stderr_base).unwrap_or(0));
+        .saturating_add(meta.stderr_base);
         if current_stdout.max(current_stderr) > replay_end {
             let (live, _) = replay_log_files(
                 app,
@@ -2985,6 +3090,8 @@ fn handle_request(app: &App, request: RpcRequest) -> Result<(), ExecdError> {
                     seccomp: caps.seccomp,
                     userns: caps.userns,
                     ro_tools: app.config.ro_tools.clone(),
+                    network_deny: true,
+                    exec_timeout: true,
                 },
             };
             response(app, request.id, Some(result_value(hello)?), None)
@@ -3273,7 +3380,7 @@ fn read_meta_from_root(root: &Path, session_id: Uuid) -> Option<SessionMeta> {
 }
 
 fn usage() {
-    eprintln!("usage: ipad-execd --stdio [--config PATH] | init --pubkey BASE64 --device-id ID --config PATH [--ro-script PATH] | revoke --config PATH | audit verify --audit PATH | run-schedule --id <id> [--home DIR] | --version");
+    eprintln!("usage: ipad-execd --stdio [--config PATH] | init --pubkey BASE64 --device-id ID --config PATH [--ro-script PATH] | revoke --config PATH | audit verify --audit PATH | run-schedule --id <id> [--home DIR] | schedule repair [--home DIR] | --version");
 }
 
 fn audit_verify(path: &Path) -> Result<bool, ExecdError> {
@@ -3325,6 +3432,28 @@ fn run_cli() -> Result<(), ExecdError> {
                 .map(PathBuf::from)
                 .unwrap_or_else(|| home_dir().join(".ipad-execd"));
             run_schedule_cli(&id, &home)
+        }
+        Some("schedule") if args.get(1).map(String::as_str) == Some("repair") => {
+            let home = match &args[2..] {
+                [] => home_dir().join(".ipad-execd"),
+                [flag, dir] if flag == "--home" && !dir.starts_with('-') => PathBuf::from(dir),
+                _ => {
+                    return Err(ExecdError::Config(
+                        "usage: ipad-execd schedule repair [--home DIR]".into(),
+                    ))
+                }
+            };
+            let (repaired, failed) = std::env::current_exe()
+                .and_then(|exe| schedule::repair_schedules(&home, &exe))
+                .unwrap_or_else(|error| {
+                    eprintln!("schedule repair: {error}");
+                    (0, 1)
+                });
+            println!("{{\"ok\":true,\"repaired\":{repaired},\"failed\":{failed}}}");
+            if failed > 0 {
+                std::process::exit(1);
+            }
+            Ok(())
         }
         Some("audit") if args.get(1).map(String::as_str) == Some("verify") => {
             let path = args

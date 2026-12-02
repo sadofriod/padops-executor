@@ -155,11 +155,16 @@ fn create_daemon_with_settings(
     let config_path = root.join("config.toml");
     fs::write(&config_path, config).unwrap();
     fs::write(root.join("authorized_clients.toml"), auth_config).unwrap();
+    launch_daemon(root, bash, path)
+}
+
+fn launch_daemon(root: &Path, bash: Option<&str>, path: Option<&str>) -> Daemon {
+    let state = root.join("state");
     let mut command = Command::new(exec_binary());
     command
         .arg("--stdio")
         .arg("--config")
-        .arg(&config_path)
+        .arg(root.join("config.toml"))
         .env("IPAD_EXECD_STATE", &state)
         .env("HOME", root)
         .stdin(Stdio::piped())
@@ -327,6 +332,120 @@ fn exec_start(daemon: &mut Daemon, id: u64, session: Uuid, script: &[u8]) -> Val
 fn list_sessions(daemon: &mut Daemon, id: u64) -> Value {
     daemon.send(id, "session.list", json!({}));
     daemon.read_control()
+}
+
+#[test]
+fn attach_unknown_session_returns_e_session_not_found() {
+    let mut daemon = start_daemon("attach-unknown", &[], None);
+    daemon.send(
+        1,
+        "session.attach",
+        json!({"session_id":Uuid::new_v4(),"from_seq":0}),
+    );
+    let response = daemon.read_control();
+    assert_eq!(response["error"]["code"], -32040);
+    assert!(response["result"].is_null());
+    assert_eq!(list_sessions(&mut daemon, 2)["id"], 2);
+    daemon.shutdown();
+}
+
+#[test]
+fn timeout_is_enforced_and_reports_124() {
+    let root = temp_dir("timeout");
+    let key = SigningKey::from_bytes((&[7_u8; 32]).into()).unwrap();
+    let next = b"printf ready";
+    let public = STANDARD.encode(key.verifying_key().to_sec1_bytes());
+    fs::write(
+        root.join("authorized_clients.toml"),
+        format!("[[authorized_clients]]\nkey_id='test-key'\npublic_key='{public}'\n"),
+    )
+    .unwrap();
+    fs::write(
+        root.join("config.toml"),
+        format!(
+            "device_id='test'\nmax_concurrent=1\n[policy]\nro_allow=['{}']\n",
+            sha_hex(next)
+        ),
+    )
+    .unwrap();
+    let mut daemon = launch_daemon(&root, None, None);
+    let session = Uuid::new_v4();
+    let mut params = exec_params(session, b"sleep 5");
+    params["timeout_ms"] = json!(500);
+    daemon.send(1, "exec.start", params);
+    assert_eq!(
+        daemon.read_control()["result"]["decision"],
+        "needs_approval"
+    );
+    let approval = daemon.read_control();
+    let start = std::time::Instant::now();
+    assert_eq!(
+        approval_response(&mut daemon, &key, &approval, false).0["result"]["decision"],
+        "run"
+    );
+    let (exit, _) = collect_exit(&mut daemon, session);
+    assert!(start.elapsed() < std::time::Duration::from_secs(3));
+    assert_eq!(exit["code"], 124);
+    assert_eq!(exit["timed_out"], true);
+    let audit = fs::read_to_string(daemon.state.join("audit.jsonl")).unwrap();
+    assert!(audit.lines().any(|line| {
+        let record: Value = serde_json::from_str(line).unwrap();
+        record["event"] == "exec_timeout"
+            && record["session_id"] == session.to_string()
+            && record["timeout_ms"] == 500
+    }));
+    let session = Uuid::new_v4();
+    assert_eq!(
+        exec_start(&mut daemon, 2, session, next)["result"]["decision"],
+        "run"
+    );
+    let (exit, _) = collect_exit(&mut daemon, session);
+    assert_eq!(exit["code"], 0);
+    assert_eq!(exit["timed_out"], false);
+    daemon.shutdown();
+}
+
+#[test]
+fn network_denied_by_default_and_allowed_when_opted_in() {
+    if ipad_sandbox::probe().landlock_abi < Some(4) {
+        println!("skipped: Landlock ABI 4 required");
+        return;
+    }
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let script = format!(
+        "python3 -c 'import socket; socket.create_connection((\"127.0.0.1\",{port}), 2)' 2>&1"
+    );
+    for (setting, allowed) in [
+        ("", false),
+        ("network='deny'", false),
+        ("network='allow'", true),
+    ] {
+        let root = temp_dir("network");
+        fs::write(root.join("authorized_clients.toml"), "").unwrap();
+        fs::write(
+            root.join("config.toml"),
+            format!(
+                "[policy]\nro_allow=['{}']\n[sandbox]\n{setting}\n",
+                sha_hex(script.as_bytes())
+            ),
+        )
+        .unwrap();
+        let mut daemon = launch_daemon(&root, None, None);
+        let session = Uuid::new_v4();
+        assert_eq!(
+            exec_start(&mut daemon, 1, session, script.as_bytes())["result"]["decision"],
+            "run"
+        );
+        let (exit, output) = collect_exit(&mut daemon, session);
+        if allowed {
+            assert_eq!(exit["code"], 0);
+        } else {
+            assert_ne!(exit["code"], 0);
+            assert!(String::from_utf8_lossy(&output).contains("Permission denied"));
+        }
+        daemon.shutdown();
+    }
 }
 
 #[test]
@@ -556,7 +675,10 @@ fn hello_reports_probe_and_allowlisted_result_precedes_output() {
         ipad_sandbox::SandboxLevel::L3 => 3,
     };
     assert_eq!(hello["result"]["sandbox_level"], expected_level);
-    assert_eq!(hello["result"]["capabilities"]["ro_tools"], json!(["cat"]));
+    let capabilities = &hello["result"]["capabilities"];
+    assert_eq!(capabilities["ro_tools"], json!(["cat"]));
+    assert_eq!(capabilities["network_deny"], true);
+    assert_eq!(capabilities["exec_timeout"], true);
     let audit_records: Vec<Value> = fs::read_to_string(daemon.state.join("audit.jsonl"))
         .unwrap()
         .lines()
@@ -1292,6 +1414,10 @@ fn escalation_forces_approval_even_for_ro_allowlisted_script() {
 #[test]
 #[ignore = "requires running execd as root; this test environment runs as a non-root user"]
 fn root_escalation_runs_as_uid0() {
+    if !nix::unistd::geteuid().is_root() {
+        println!("skipped: root privileges required");
+        return;
+    }
     let key = SigningKey::from_bytes((&[31_u8; 32]).into()).unwrap();
     let script = b"id -u";
     let mut daemon = start_daemon("root-escalation-uid", &[], Some(&key));

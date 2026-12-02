@@ -43,7 +43,7 @@ Do not treat a macOS run as an enforced sandbox.
 | L3 | seccomp + Landlock ABI 1 or newer + unprivileged user namespaces | All three mechanisms are available. |
 
 Level selection reports capabilities, not a claim that every optional policy
-is enforceable. In particular, `network = Deny` requires **Landlock ABI 4 or
+is enforceable. In particular, `network = "deny"` requires **Landlock ABI 4 or
 newer**. It is rejected when the kernel cannot enforce that policy; it is not
 silently downgraded. Check the `hello_ok` capability response and the daemon's
 reported sandbox level after starting it. A Linux kernel with seccomp filter
@@ -52,9 +52,11 @@ L2/L3; user namespaces must be permitted for L3. Distribution/container policy
 may disable these features even when the kernel supports them.
 
 The default child policy denies network access, uses a read-only filesystem
-view, allows only explicitly configured writable paths, and applies CPU,
-process/thread, file-size, and descriptor limits. The daemon itself needs
-writable storage for its state, logs, sessions, and audit records.
+view, allows only explicitly configured writable paths, and enforces a wall-clock
+timeout and limits on process count, file size, and open file descriptors. The
+daemon itself needs writable storage for its state, logs, sessions, and audit records.
+Denials are enforced by the kernel; the executor does not attribute individual
+denials, so `sandbox_denied` in `exec.exit` is currently an empty list.
 
 ## Install
 
@@ -74,7 +76,8 @@ cat ipad-execd | sh installer/install.sh \
 
 Use the corresponding binary artifact for the server architecture. The
 installer checks the ELF architecture and invokes `ipad-execd init` before
-replacing the active binary/configuration. Protect the home directory and
+switching `bin/current`. Reinstalling preserves the existing `config.toml`
+byte-for-byte and replaces `authorized_clients.toml`. Protect the home directory and
 authorized-client configuration as credentials. The installer requires
 `HOME` to exist; `--home` can select another directory inside `HOME`.
 
@@ -83,9 +86,16 @@ authorized-client configuration as credentials. The installer requires
 The installer creates `~/.ipad-execd/config.toml`,
 `~/.ipad-execd/authorized_clients.toml`, `state/`, and `log/`. Review the
 configuration and choose policy explicitly. Add only trusted writable paths
-to `[sandbox].writable`; keep the default network-deny policy unless the
-workload requires network access. The client public key is registered by the
-installer; restrict access to both generated files.
+to `[sandbox].writable`. The client public key is registered by the installer;
+restrict access to both generated files.
+
+```toml
+[sandbox]
+network = "deny" # default when omitted
+```
+
+Workloads that need network access require an explicit `network = "allow"` in
+this section. This setting applies to scheduled runs as well as live sessions.
 
 The daemon uses stdio rather than listening on a socket. Run it under a
 supervisor or as the remote command of an authenticated transport, using the
@@ -103,6 +113,20 @@ commands. To revoke configured client approvals, use:
 ```sh
 ipad-execd revoke --config "$HOME/.ipad-execd/config.toml"
 ```
+
+## Repair scheduled commands after an upgrade
+
+Cron entries and systemd units use `bin/current/ipad-execd` so they follow
+executor upgrades. After switching `bin/current`, the installer makes a
+best-effort repair of enabled schedules created by older executors. To rerun
+the repair and see its result:
+
+```sh
+"$HOME/.ipad-execd/bin/current/ipad-execd" schedule repair --home "$HOME/.ipad-execd"
+```
+
+`--home` defaults to `$HOME/.ipad-execd`. The command prints one JSON line
+with `repaired` and `failed` counts and exits non-zero if any repair failed.
 
 ## Audit log and offline verification
 

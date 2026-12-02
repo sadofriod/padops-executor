@@ -226,6 +226,9 @@ pub struct ExecExit {
     pub session_id: Uuid,
     /// Process exit code.
     pub code: i32,
+    /// Whether the executor terminated the run at its wall-clock deadline.
+    #[serde(default)]
+    pub timed_out: bool,
     /// Final output sequence number.
     pub last_seq: u64,
     /// Execution duration in milliseconds.

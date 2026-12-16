@@ -7,6 +7,8 @@ checks signed client approvals and policy, and starts commands inside the
 available Linux sandbox. The iOS application is distributed separately and is
 not part of this repository.
 
+The iOS app is **PadOps** — available on the App Store: <https://apps.apple.com/app/id6839504863> (US$19.99).
+
 This repository is the open-core server executor and protocol/policy support
 code. It does not contain the iOS app, a network listener, or a service manager
 unit. An operator is responsible for providing an authenticated transport

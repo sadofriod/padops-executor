@@ -94,6 +94,16 @@ pub trait SchedulerRegistrar: Send + Sync {
 #[derive(Default)]
 pub struct SystemSchedulerRegistrar;
 
+fn stable_executable(executable: &Path) -> PathBuf {
+    if let Some(bin) = executable.parent().and_then(Path::parent) {
+        let current = bin.join("current");
+        if executable.ends_with("ipad-execd") && bin.ends_with("bin") && current.exists() {
+            return current.join("ipad-execd");
+        }
+    }
+    executable.to_path_buf()
+}
+
 impl SchedulerRegistrar for SystemSchedulerRegistrar {
     fn register(
         &self,
@@ -102,10 +112,11 @@ impl SchedulerRegistrar for SystemSchedulerRegistrar {
         executable: &Path,
     ) -> io::Result<ScheduleRegistration> {
         let unit = format!("ipad-agent-schedule-{}", schedule.id);
+        let executable = stable_executable(executable);
         if Path::new("/run/systemd/system").exists() {
             let service = format!(
                 "[Unit]\nDescription=iPad Agent scheduled task\n\n[Service]\nType=oneshot\nExecStart={} run-schedule --id {} --home {}\n",
-                systemd_quote(executable),
+                systemd_quote(&executable),
                 schedule.id,
                 systemd_quote(home),
             );
@@ -132,7 +143,7 @@ impl SchedulerRegistrar for SystemSchedulerRegistrar {
                 unit,
             })
         } else {
-            register_cron(schedule, home, executable, &unit)?;
+            register_cron(schedule, home, &executable, &unit)?;
             Ok(ScheduleRegistration {
                 kind: "cron".into(),
                 unit,
@@ -219,7 +230,10 @@ fn systemd_timer(spec: &ScheduleSpec) -> io::Result<String> {
 }
 
 fn run_command(program: &str, args: &[&str]) -> io::Result<()> {
-    let status = Command::new(program).args(args).status()?;
+    let status = Command::new(program)
+        .args(args)
+        .stdout(std::process::Stdio::null())
+        .status()?;
     if status.success() {
         Ok(())
     } else {
@@ -312,6 +326,7 @@ fn edit_crontab(unit: &str, replacement: Option<&str>) -> io::Result<()> {
     let mut child = Command::new("crontab")
         .args(["-u", "root", "-"])
         .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
         .spawn()?;
     use std::io::Write;
     child
@@ -390,6 +405,47 @@ pub fn validate_id(id: &str) -> bool {
 
 pub fn load_schedule(root: &Path, id: &str) -> io::Result<ScheduleRecord> {
     serde_json::from_slice(&fs::read(schedule_path(root, id))?).map_err(io::Error::other)
+}
+
+pub fn repair_schedules(home: &Path, executable: &Path) -> io::Result<(usize, usize)> {
+    let entries = match fs::read_dir(home.join("schedules")) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok((0, 0)),
+        Err(error) => return Err(error),
+    };
+    let mut repaired = 0;
+    let mut failed = 0;
+    for entry in entries {
+        match entry.and_then(|entry| repair_schedule(home, executable, &entry.path())) {
+            Ok(true) => repaired += 1,
+            Ok(false) => (),
+            Err(error) => {
+                failed += 1;
+                eprintln!("schedule repair: {error}");
+            }
+        }
+    }
+    Ok((repaired, failed))
+}
+
+fn repair_schedule(home: &Path, executable: &Path, path: &Path) -> io::Result<bool> {
+    if path.extension().is_none_or(|ext| ext != "json") {
+        return Ok(false);
+    }
+    let mut record: ScheduleRecord = serde_json::from_slice(&fs::read(path)?)?;
+    if !record.enabled {
+        return Ok(false);
+    }
+    if !validate_id(&record.id) || schedule_path(home, &record.id) != path {
+        return Err(io::Error::other(format!(
+            "invalid schedule: {}",
+            path.display()
+        )));
+    }
+    SystemSchedulerRegistrar.unregister(&record.registration)?;
+    record.registration = SystemSchedulerRegistrar.register(&record, home, executable)?;
+    store_schedule(home, &record)?;
+    Ok(true)
 }
 
 pub fn validate_spec(spec: &ScheduleSpec) -> Result<(), String> {

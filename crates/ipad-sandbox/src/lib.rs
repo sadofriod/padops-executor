@@ -137,23 +137,50 @@ impl SandboxChild {
         }
         #[cfg(target_os = "linux")]
         {
-            use std::os::unix::process::ExitStatusExt;
-            let pid = self.pid.expect("Linux child pid");
-            let status = nix::sys::wait::waitpid(nix::unistd::Pid::from_raw(pid), None)
-                .map_err(std::io::Error::other)?;
-            self.pid = None;
-            let raw = match status {
-                nix::sys::wait::WaitStatus::Exited(_, code) => code << 8,
-                nix::sys::wait::WaitStatus::Signaled(_, signal, core) => {
-                    signal as i32 | if core { 0x80 } else { 0 }
-                }
-                _ => 0,
-            };
-            Ok(ExitStatus::from_raw(raw))
+            Ok(self
+                .wait_pid(None)?
+                .expect("blocking wait returned no status"))
         }
         #[cfg(not(target_os = "linux"))]
         {
             unreachable!("managed child missing")
+        }
+    }
+
+    /// Returns the child's exit status if it has exited, without blocking.
+    pub fn try_wait(&mut self) -> std::io::Result<Option<ExitStatus>> {
+        if let Some(child) = self.child.as_mut() {
+            return child.try_wait();
+        }
+        #[cfg(target_os = "linux")]
+        {
+            self.wait_pid(Some(nix::sys::wait::WaitPidFlag::WNOHANG))
+        }
+        #[cfg(not(target_os = "linux"))]
+        unreachable!("managed child missing")
+    }
+
+    #[cfg(target_os = "linux")]
+    fn wait_pid(
+        &mut self,
+        flags: Option<nix::sys::wait::WaitPidFlag>,
+    ) -> std::io::Result<Option<ExitStatus>> {
+        use nix::sys::wait::{waitpid, WaitStatus};
+        use std::os::unix::process::ExitStatusExt;
+
+        let pid = nix::unistd::Pid::from_raw(self.pid.expect("Linux child pid"));
+        loop {
+            let raw = match waitpid(pid, flags) {
+                Ok(WaitStatus::Exited(_, code)) => code << 8,
+                Ok(WaitStatus::Signaled(_, signal, core)) => {
+                    signal as i32 | if core { 0x80 } else { 0 }
+                }
+                Ok(WaitStatus::StillAlive) => return Ok(None),
+                Ok(_) | Err(nix::errno::Errno::EINTR) => continue,
+                Err(error) => return Err(std::io::Error::from_raw_os_error(error as i32)),
+            };
+            self.pid = None;
+            return Ok(Some(ExitStatus::from_raw(raw)));
         }
     }
 
@@ -241,9 +268,9 @@ pub fn spawn_with_io(
     spawn_with_io_options(cfg, argv, env, stdin, stdout, stderr, false)
 }
 
-/// Starts a command in a new session where the platform supports `setsid`.
-/// On macOS, where this syscall is unavailable, this is equivalent to
-/// [`spawn_with_io`].
+/// Starts a command in a private process group (a new session on Linux).
+/// Script input is streamed concurrently so the caller can supervise the child
+/// even if it stops reading stdin.
 pub fn spawn_with_io_new_session(
     cfg: &SandboxConfig,
     argv: &[String],
@@ -294,8 +321,6 @@ fn spawn_with_caps(
     {
         validate_network_policy(cfg, _caps)?;
     }
-    #[cfg(not(target_os = "linux"))]
-    let _ = new_session;
     let _cfg = cfg.clone();
     let argv = argv.to_vec();
     let env = env.to_vec();
@@ -309,7 +334,7 @@ fn spawn_with_caps(
                     &argv,
                     &env,
                     _caps,
-                    stdin.as_deref(),
+                    stdin,
                     stdout.as_ref(),
                     stderr.as_ref(),
                     new_session,
@@ -318,6 +343,11 @@ fn spawn_with_caps(
             #[cfg(not(target_os = "linux"))]
             {
                 let mut command = std::process::Command::new(&argv[0]);
+                #[cfg(unix)]
+                if new_session {
+                    use std::os::unix::process::CommandExt;
+                    command.process_group(0);
+                }
                 command
                     .args(&argv[1..])
                     .env_clear()
@@ -339,15 +369,14 @@ fn spawn_with_caps(
                     sandboxed: false,
                 };
                 if let Some(stdin) = stdin {
-                    use std::io::Write;
-                    let mut input = sandbox_child
+                    let input = sandbox_child
                         .child
                         .as_mut()
                         .expect("new child exists")
                         .stdin
                         .take()
                         .expect("piped stdin configured");
-                    input.write_all(&stdin)?;
+                    write_script(input, stdin, new_session)?;
                 }
                 Ok(sandbox_child)
             }
@@ -355,6 +384,22 @@ fn spawn_with_caps(
         .map_err(SandboxError::Io)?
         .join()
         .map_err(|_| SandboxError::WorkerPanicked)?
+}
+
+fn write_script(
+    mut pipe: impl std::io::Write + Send + 'static,
+    bytes: Vec<u8>,
+    concurrent: bool,
+) -> std::io::Result<()> {
+    if concurrent {
+        std::thread::Builder::new().spawn(move || {
+            // The child can exit (including on timeout) without reading all input.
+            let _ = pipe.write_all(&bytes);
+        })?;
+        Ok(())
+    } else {
+        pipe.write_all(&bytes)
+    }
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -504,7 +549,7 @@ mod linux {
         argv: &[String],
         env: &[(String, String)],
         caps: SandboxCaps,
-        stdin: Option<&[u8]>,
+        stdin: Option<Vec<u8>>,
         stdout: Option<&std::fs::File>,
         stderr: Option<&std::fs::File>,
         new_session: bool,
@@ -558,9 +603,8 @@ mod linux {
             // SAFETY: fds[0] is the parent's unused read end returned by pipe2.
             unsafe { libc::close(fds[0]) };
             // SAFETY: fds[1] is the writable pipe end returned by pipe2.
-            let mut input = unsafe { std::fs::File::from_raw_fd(fds[1]) };
-            use std::io::Write;
-            if let Err(error) = input.write_all(stdin) {
+            let input = unsafe { std::fs::File::from_raw_fd(fds[1]) };
+            if let Err(error) = super::write_script(input, stdin, new_session) {
                 let _ = nix::sys::signal::kill(
                     nix::unistd::Pid::from_raw(pid),
                     nix::sys::signal::Signal::SIGKILL,
@@ -1218,16 +1262,33 @@ mod tests {
             println!("skipped: Landlock ABI 4 required");
             return;
         }
-        let network_command = "python3 -c 'import socket; s=socket.socket(); s.settimeout(3); s.connect((\"127.0.0.1\",9))'";
-        let (status, stderr) = run_shell(network_command, config);
+        if !std::process::Command::new("python3")
+            .arg("--version")
+            .env("PATH", "/usr/bin:/bin")
+            .output()
+            .is_ok_and(|output| output.status.success())
+        {
+            println!("skipped: Python 3 required");
+            return;
+        }
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accept = std::thread::spawn(move || listener.accept().unwrap());
+        let network_command = format!(
+            "python3 -c 'import socket; socket.create_connection((\"127.0.0.1\",{port}), 3)'"
+        );
+        let (status, stderr) = run_shell(&network_command, config);
         assert!(
             !status.success(),
-            "connection to 127.0.0.1:9 unexpectedly succeeded"
+            "connection to 127.0.0.1:{port} unexpectedly succeeded"
         );
-        assert_permission_denied(&stderr);
+        assert!(
+            stderr.contains("Permission denied") || stderr.contains("EACCES"),
+            "{stderr}"
+        );
 
         let (allowed_status, allowed_stderr) = run_shell(
-            network_command,
+            &network_command,
             SandboxConfig {
                 network: NetworkPolicy::Allow,
                 ..SandboxConfig::default()
@@ -1237,6 +1298,7 @@ mod tests {
             allowed_status.success(),
             "network allow control failed: {allowed_stderr}"
         );
+        accept.join().unwrap();
     }
 
     #[cfg(target_os = "linux")]

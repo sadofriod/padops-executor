@@ -36,6 +36,8 @@ pub struct ScheduleRecord {
     pub created_by: CreatedBy,
     pub approval: ApprovalEvidence,
     pub registration: ScheduleRegistration,
+    #[serde(default)]
+    pub origin_trace_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -77,6 +79,7 @@ impl ScheduleRecord {
                 kind: "pending".into(),
                 unit: String::new(),
             },
+            origin_trace_id: None,
         }
     }
 }
@@ -538,6 +541,7 @@ mod tests {
                 kind: "mock".into(),
                 unit: "u".into(),
             },
+            origin_trace_id: None,
         };
         store_schedule(&root, &record).unwrap();
         let runs = root.join("schedules/sc-list/runs");
@@ -620,6 +624,7 @@ mod tests {
                 kind: "mock".into(),
                 unit: "unit".into(),
             },
+            origin_trace_id: None,
         };
         store_schedule(&root, &record).unwrap();
         assert_eq!(
@@ -733,6 +738,7 @@ mod tests {
                 kind: "mock".into(),
                 unit: "unit-1".into(),
             },
+            origin_trace_id: None,
         };
         store_schedule(&root, &record).unwrap();
         let stored = load_schedule(&root, "sc-delete").unwrap();
@@ -776,6 +782,7 @@ mod tests {
                 kind: "mock".into(),
                 unit: "unit".into(),
             },
+            origin_trace_id: None,
         };
         store_schedule(&root, &record).unwrap();
         assert!(crate::unregister_schedule(&root, &record, &FailingRegistrar).is_err());
@@ -791,8 +798,21 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
         let app = crate::tests::test_app(&root);
         let script = b"echo scheduled";
-        crate::schedule_create(&app,1,serde_json::json!({"name":"nightly","script_b64":base64::engine::general_purpose::STANDARD.encode(script),"cwd":"/tmp","schedule":{"kind":"hourly"}})).unwrap();
+        crate::schedule_create(&app,1,serde_json::json!({"name":"nightly","script_b64":base64::engine::general_purpose::STANDARD.encode(script),"cwd":"/tmp","schedule":{"kind":"hourly"},"trace_id":"1234567890abcdef1234567890abcdef"})).unwrap();
         let pending = app.pending.lock().unwrap().values().next().unwrap().clone();
+        assert_eq!(
+            pending.request.trace_id.as_deref(),
+            Some("1234567890abcdef1234567890abcdef")
+        );
+        assert_eq!(
+            pending
+                .schedule
+                .as_ref()
+                .unwrap()
+                .origin_trace_id
+                .as_deref(),
+            Some("1234567890abcdef1234567890abcdef")
+        );
         let key = SigningKey::from_bytes((&[7u8; 32]).into()).unwrap();
         let digest = ipad_proto::approval_digest(&ipad_proto::ApprovalDigestInput {
             approval_id: pending.request.approval_id.clone(),
@@ -830,6 +850,24 @@ mod tests {
         assert_eq!(stored.approval.key_id, "test-key");
         assert!(stored.approval.shown);
         assert_eq!(stored.script_sha256, pending.request.script_sha256);
+        assert_eq!(
+            stored.origin_trace_id.as_deref(),
+            Some("1234567890abcdef1234567890abcdef")
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn schedule_create_rejects_invalid_origin_trace_id() {
+        let root = std::env::temp_dir().join(format!(
+            "ipad-schedule-trace-invalid-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let app = crate::tests::test_app(&root);
+        crate::schedule_create(&app, 1, serde_json::json!({"name":"nightly","script_b64":"ZWNobyBoaQ==","cwd":"/tmp","schedule":{"kind":"hourly"},"trace_id":"UPPER"})).unwrap();
+        assert!(app.pending.lock().unwrap().is_empty());
+        assert!(!root.join("schedules").exists());
         let _ = fs::remove_dir_all(root);
     }
 

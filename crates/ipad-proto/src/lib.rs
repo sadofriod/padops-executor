@@ -13,5 +13,6 @@ pub use msg::{
     ExecMode, ExecStart, ExecStartResult, Hello, HelloOk, Message, RpcError, RpcRequest,
     RpcResponse, SandboxDenied, ScheduleCreate, ScheduleRuns, ScheduleSpec, SessionAttach,
     SessionInfo, SessionList, SessionListResult, Status, E_APPROVAL_TIMEOUT, E_BUSY, E_INTERNAL,
-    E_POLICY_DENIED, E_SANDBOX_UNAVAILABLE, E_SESSION_NOT_FOUND, E_SIG, E_VERSION,
+    E_POLICY_DENIED, E_SANDBOX_UNAVAILABLE, E_SESSION_NOT_FOUND, E_SIG, E_TRACE_CONFLICT,
+    E_TRACE_INVALID, E_VERSION,
 };

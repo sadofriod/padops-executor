@@ -12,7 +12,7 @@ use ipad_proto::{
     decode_frame_body, encode_frame, ApprovalDecision, ApprovalRequest as ProtoApprovalRequest,
     ApprovalResponse, Capabilities, Decision, ExecMode, ExecStartResult, Frame, HelloOk, RpcError,
     RpcRequest, RpcResponse, SessionAttach, Stream, E_APPROVAL_TIMEOUT, E_BUSY, E_INTERNAL,
-    E_POLICY_DENIED, E_SESSION_NOT_FOUND, E_SIG, E_VERSION,
+    E_POLICY_DENIED, E_SESSION_NOT_FOUND, E_SIG, E_TRACE_CONFLICT, E_TRACE_INVALID, E_VERSION,
 };
 use ipad_sandbox::{NetworkPolicy, SandboxConfig};
 use nix::sys::signal::{kill, Signal};
@@ -71,6 +71,8 @@ struct ExecStartRequest {
     escalation: Vec<String>,
     #[serde(default)]
     reason: Option<String>,
+    #[serde(default)]
+    trace_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -79,6 +81,8 @@ struct AuditListRequest {
     limit: usize,
     #[serde(default)]
     before_seq: Option<u64>,
+    #[serde(default)]
+    trace_id: Option<String>,
 }
 
 fn default_audit_limit() -> usize {
@@ -233,6 +237,8 @@ struct Pending {
     pty: Option<PtyRequest>,
     #[serde(default)]
     schedule: Option<PendingSchedule>,
+    #[serde(default)]
+    trace_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -241,6 +247,8 @@ struct PendingSchedule {
     name: String,
     script_b64: String,
     schedule: ScheduleSpec,
+    #[serde(default)]
+    origin_trace_id: Option<String>,
 }
 
 fn default_pending_status() -> String {
@@ -266,6 +274,70 @@ struct SessionMeta {
     stdout_base: u64,
     #[serde(default)]
     stderr_base: u64,
+    #[serde(default)]
+    trace_id: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct TraceShow {
+    trace_id: String,
+    audit: Vec<Value>,
+    sessions: Vec<Value>,
+    schedule_runs: Vec<Value>,
+}
+
+fn trace_show_value(home: &Path, trace_id: &str) -> Result<TraceShow, ExecdError> {
+    if !valid_trace_id(trace_id) {
+        return Err(ExecdError::Config(
+            "trace_id must be 32 lowercase hexadecimal characters".into(),
+        ));
+    }
+    let _bindings = trace_bindings(&home.join("state/traces.jsonl"))?;
+    let mut audit = audit_lines(&home.join("state/audit.jsonl"))?
+        .into_iter()
+        .filter_map(|line| serde_json::from_str::<Value>(&line).ok())
+        .filter(|record| record.get("trace_id").and_then(Value::as_str) == Some(trace_id))
+        .collect::<Vec<_>>();
+    let mut sessions = Vec::new();
+    let sessions_root = home.join("state/sessions");
+    if let Ok(entries) = fs::read_dir(sessions_root) {
+        for entry in entries.flatten() {
+            let path = entry.path().join("meta.json");
+            if let Ok(meta) = fs::read(path) {
+                if let Ok(value) = serde_json::from_slice::<Value>(&meta) {
+                    if value.get("trace_id").and_then(Value::as_str) == Some(trace_id) {
+                        sessions.push(value);
+                    }
+                }
+            }
+        }
+    }
+    let mut schedule_runs = Vec::new();
+    let schedules_root = home.join("schedules");
+    if let Ok(schedules) = fs::read_dir(schedules_root) {
+        for schedule in schedules.flatten().filter(|entry| entry.path().is_dir()) {
+            if let Ok(runs) = fs::read_dir(schedule.path().join("runs")) {
+                for run in runs.flatten() {
+                    if let Ok(bytes) = fs::read(run.path()) {
+                        if let Ok(value) = serde_json::from_slice::<Value>(&bytes) {
+                            if value.get("trace_id").and_then(Value::as_str) == Some(trace_id) {
+                                schedule_runs.push(value);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    audit.sort_by_key(|value| value.get("seq").and_then(Value::as_u64).unwrap_or(0));
+    sessions.sort_by_key(|value| value.get("started_at").and_then(Value::as_u64).unwrap_or(0));
+    schedule_runs.sort_by_key(|value| value.get("started_at").and_then(Value::as_u64).unwrap_or(0));
+    Ok(TraceShow {
+        trace_id: trace_id.to_owned(),
+        audit,
+        sessions,
+        schedule_runs,
+    })
 }
 
 #[derive(Clone)]
@@ -317,6 +389,7 @@ fn make_meta(
     approval_id: Option<String>,
     reason: Option<String>,
     pty: bool,
+    trace_id: Option<String>,
 ) -> SessionMeta {
     SessionMeta {
         session_id,
@@ -333,6 +406,7 @@ fn make_meta(
         pgid: None,
         stdout_base: 0,
         stderr_base: 0,
+        trace_id,
     }
 }
 
@@ -683,6 +757,26 @@ fn to_policy(cfg: &PolicyConfigSerde) -> Result<PolicyConfig, ExecdError> {
 
 fn audit_write(app: &App, event: &str, fields: Value) -> Result<(), ExecdError> {
     let mut record = fields.as_object().cloned().unwrap_or_default();
+    if !record.contains_key("trace_id") {
+        let session_id = record
+            .get("session_id")
+            .and_then(Value::as_str)
+            .and_then(|value| Uuid::parse_str(value).ok());
+        let trace_id = session_id
+            .and_then(|session_id| read_meta(app, session_id))
+            .and_then(|meta| meta.trace_id)
+            .or_else(|| {
+                let approval_id = record.get("approval_id")?.as_str()?;
+                app.pending
+                    .lock()
+                    .ok()?
+                    .get(approval_id)
+                    .and_then(|pending| pending.request.trace_id.clone())
+            });
+        if let Some(trace_id) = trace_id {
+            record.insert("trace_id".into(), Value::String(trace_id));
+        }
+    }
     record.insert("event".into(), Value::String(event.to_owned()));
     record.insert("ts".into(), Value::from(now()));
     record.insert("uid".into(), Value::from(nix::unistd::getuid().as_raw()));
@@ -708,6 +802,134 @@ fn audit_write(app: &App, event: &str, fields: Value) -> Result<(), ExecdError> 
     let mut file = OpenOptions::new().create(true).append(true).open(path)?;
     writeln!(file, "{line}")?;
     Ok(())
+}
+
+fn valid_trace_id(trace_id: &str) -> bool {
+    trace_id.len() == 32
+        && trace_id
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct TraceBinding {
+    trace_id: String,
+    script_sha256: String,
+    session_id: Uuid,
+    ts: u64,
+}
+
+fn trace_bindings(path: &Path) -> Result<Vec<TraceBinding>, ExecdError> {
+    let text = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error.into()),
+    };
+    text.lines()
+        .map(|line| {
+            serde_json::from_str(line).map_err(|error| ExecdError::Config(error.to_string()))
+        })
+        .collect()
+}
+
+fn trace_binding(app: &App, trace_id: &str) -> Result<Option<TraceBinding>, ExecdError> {
+    Ok(trace_bindings(&app.state.join("traces.jsonl"))?
+        .into_iter()
+        .find(|binding| binding.trace_id == trace_id))
+}
+
+fn append_trace_binding(
+    app: &App,
+    trace_id: &str,
+    script_sha256: &str,
+    session_id: Uuid,
+) -> Result<(), ExecdError> {
+    let path = app.state.join("traces.jsonl");
+    fs::create_dir_all(&app.state)?;
+    #[cfg(unix)]
+    let mut file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        use std::os::unix::fs::PermissionsExt;
+        let file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .mode(0o600)
+            .open(&path)?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+        file
+    };
+    #[cfg(not(unix))]
+    let mut file = OpenOptions::new().create(true).append(true).open(path)?;
+    serde_json::to_writer(
+        &mut file,
+        &TraceBinding {
+            trace_id: trace_id.to_owned(),
+            script_sha256: script_sha256.to_owned(),
+            session_id,
+            ts: now(),
+        },
+    )
+    .map_err(|error| ExecdError::Config(error.to_string()))?;
+    writeln!(file)?;
+    Ok(())
+}
+
+fn fresh_trace_id(app: &App) -> Result<String, ExecdError> {
+    loop {
+        let trace_id = Uuid::new_v4().simple().to_string();
+        if !trace_id_known(app, &trace_id)? {
+            return Ok(trace_id);
+        }
+    }
+}
+
+fn trace_id_known(app: &App, trace_id: &str) -> Result<bool, ExecdError> {
+    if trace_binding(app, trace_id)?.is_some() {
+        return Ok(true);
+    }
+    let has_trace = |value: &Value| value.get("trace_id").and_then(Value::as_str) == Some(trace_id);
+    for line in audit_lines(&app.state.join("audit.jsonl"))? {
+        if serde_json::from_str::<Value>(&line).is_ok_and(|value| has_trace(&value)) {
+            return Ok(true);
+        }
+    }
+    if let Ok(entries) = fs::read_dir(&app.sessions_root) {
+        for entry in entries.flatten() {
+            if fs::read(entry.path().join("meta.json"))
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+                .is_some_and(|value| has_trace(&value))
+            {
+                return Ok(true);
+            }
+        }
+    }
+    let home = app.state.parent().unwrap_or_else(|| Path::new("."));
+    if let Ok(schedules) = fs::read_dir(home.join("schedules")) {
+        for schedule in schedules.flatten() {
+            if schedule.path().extension().is_some_and(|ext| ext == "json")
+                && fs::read(schedule.path())
+                    .ok()
+                    .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+                    .is_some_and(|value| {
+                        value.get("origin_trace_id").and_then(Value::as_str) == Some(trace_id)
+                    })
+            {
+                return Ok(true);
+            }
+            if let Ok(runs) = fs::read_dir(schedule.path().join("runs")) {
+                if runs.flatten().any(|entry| {
+                    fs::read(entry.path())
+                        .ok()
+                        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+                        .is_some_and(|value| has_trace(&value))
+                }) {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    Ok(false)
 }
 
 fn audit_lines(path: &Path) -> Result<Vec<String>, ExecdError> {
@@ -766,7 +988,6 @@ fn audit_verify_result(path: &Path) -> Result<AuditVerifyResult, ExecdError> {
 fn audit_list(app: &App, id: u64, params: AuditListRequest) -> Result<(), ExecdError> {
     let limit = params.limit.clamp(1, 200);
     let lines = audit_lines(&app.state.join("audit.jsonl"))?;
-    let total = lines.len();
     let mut records = lines
         .into_iter()
         .map(|line| {
@@ -779,6 +1000,12 @@ fn audit_list(app: &App, id: u64, params: AuditListRequest) -> Result<(), ExecdE
             Ok((seq, record))
         })
         .collect::<Result<Vec<_>, ExecdError>>()?;
+    let filtered_trace = params.trace_id.clone();
+    if let Some(trace_id) = filtered_trace.as_deref() {
+        records
+            .retain(|(_, record)| record.get("trace_id").and_then(Value::as_str) == Some(trace_id));
+    }
+    let total = records.len();
     records.sort_by_key(|record| std::cmp::Reverse(record.0));
     if let Some(before_seq) = params.before_seq {
         records.retain(|(seq, _)| *seq < before_seq);
@@ -915,7 +1142,7 @@ fn expire_pending(app: &App, current_time: u64) -> Result<(), ExecdError> {
         audit_write(
             app,
             "approval",
-            json!({"approval_id":approval_id,"result":"expired","reason":"expired"}),
+            json!({"trace_id":entry.request.trace_id,"approval_id":approval_id,"result":"expired","reason":"expired"}),
         )?;
         write_notification(
             app,
@@ -965,6 +1192,22 @@ fn resolve_bash() -> Result<PathBuf, ExecError> {
 }
 
 fn exec_start(app: &App, id: u64, req: ExecStartRequest) -> Result<(), ExecdError> {
+    if req
+        .trace_id
+        .as_deref()
+        .is_some_and(|trace_id| !valid_trace_id(trace_id))
+    {
+        return error(
+            app,
+            id,
+            E_TRACE_INVALID,
+            "trace_id must be 32 lowercase hexadecimal characters",
+        );
+    }
+    let trace_id = match req.trace_id.clone() {
+        Some(trace_id) => trace_id,
+        None => fresh_trace_id(app)?,
+    };
     expire_pending(app, now())?;
     let reason = req
         .reason
@@ -976,7 +1219,7 @@ fn exec_start(app: &App, id: u64, req: ExecStartRequest) -> Result<(), ExecdErro
         audit_write(
             app,
             "decision",
-            json!({"session_id":req.session_id,"decision":"denied","escalation":req.escalation,"reason":"pty_escalation_not_allowed","session_reason":reason,"pty":{"cols":pty.cols,"rows":pty.rows}}),
+            json!({"trace_id":trace_id,"session_id":req.session_id,"decision":"denied","escalation":req.escalation,"reason":"pty_escalation_not_allowed","session_reason":reason,"pty":{"cols":pty.cols,"rows":pty.rows}}),
         )?;
         return error(
             app,
@@ -989,7 +1232,7 @@ fn exec_start(app: &App, id: u64, req: ExecStartRequest) -> Result<(), ExecdErro
         audit_write(
             app,
             "decision",
-            json!({"session_id":req.session_id,"decision":"denied","escalation":req.escalation,"reason":"unknown_escalation","session_reason":reason}),
+            json!({"trace_id":trace_id,"session_id":req.session_id,"decision":"denied","escalation":req.escalation,"reason":"unknown_escalation","session_reason":reason}),
         )?;
         return error(
             app,
@@ -1014,6 +1257,23 @@ fn exec_start(app: &App, id: u64, req: ExecStartRequest) -> Result<(), ExecdErro
         Err(_) => return error(app, id, E_POLICY_DENIED, "invalid script encoding"),
     };
     let digest_hex = script_digest(&script);
+    if let Some(binding) = trace_binding(app, &trace_id)? {
+        if binding.script_sha256 != digest_hex {
+            audit_write(
+                app,
+                "decision",
+                json!({"trace_id":trace_id,"session_id":req.session_id,"decision":"denied","reason":"trace_conflict","script_sha256":digest_hex,"bound_script_sha256":binding.script_sha256}),
+            )?;
+            return error(
+                app,
+                id,
+                E_TRACE_CONFLICT,
+                "trace_id is already bound to a different script",
+            );
+        }
+    } else {
+        append_trace_binding(app, &trace_id, &digest_hex, req.session_id)?;
+    }
     let digest: [u8; 32] = Sha256::digest(&script).into();
     let args = vec![bash.to_string_lossy().into_owned(), "-s".to_owned()];
     let mut nonce_source = || Uuid::new_v4().as_u64_pair().0;
@@ -1031,13 +1291,14 @@ fn exec_start(app: &App, id: u64, req: ExecStartRequest) -> Result<(), ExecdErro
         audit_write(
             app,
             "decision",
-            json!({"session_id":session_id,"decision":"denied","rule":rule,"reason":if script_denial.is_some() { "script_pattern" } else { "policy_pattern" },"escalation":req.escalation.clone()}),
+            json!({"trace_id":trace_id,"session_id":session_id,"decision":"denied","rule":rule,"reason":if script_denial.is_some() { "script_pattern" } else { "policy_pattern" },"escalation":req.escalation.clone()}),
         )?;
         let value = result_value(ExecStartResult {
             decision: Decision::Denied,
             session_id,
             sandbox_level: app.sandbox_level,
             approval_id: None,
+            trace_id: Some(trace_id),
         })?;
         return response(app, id, Some(value), None);
     }
@@ -1060,7 +1321,7 @@ fn exec_start(app: &App, id: u64, req: ExecStartRequest) -> Result<(), ExecdErro
                     audit_write(
                         app,
                         "decision",
-                        json!({"session_id":session_id,"decision":"busy","escalation":req.escalation.clone()}),
+                        json!({"trace_id":trace_id,"session_id":session_id,"decision":"busy","escalation":req.escalation.clone()}),
                     )?;
                     return error(app, id, E_BUSY, "maximum concurrent sessions reached");
                 }
@@ -1077,6 +1338,7 @@ fn exec_start(app: &App, id: u64, req: ExecStartRequest) -> Result<(), ExecdErro
                 None,
                 reason.clone(),
                 req.pty.is_some(),
+                Some(trace_id.clone()),
             );
             let session_directory = session_dir(app, session_id);
             fs::create_dir_all(&session_directory)?;
@@ -1084,18 +1346,19 @@ fn exec_start(app: &App, id: u64, req: ExecStartRequest) -> Result<(), ExecdErro
             audit_write(
                 app,
                 "decision",
-                json!({"session_id":session_id,"decision":"run","escalation":req.escalation.clone(),"reason":reason}),
+                json!({"trace_id":trace_id,"session_id":session_id,"decision":"run","escalation":req.escalation.clone(),"reason":reason}),
             )?;
             audit_write(
                 app,
                 "execution",
-                json!({"session_id":session_id,"run_id":run_id,"script_sha256":digest_hex,"result":"started","escalation":req.escalation.clone(),"reason":reason}),
+                json!({"trace_id":trace_id,"session_id":session_id,"run_id":run_id,"script_sha256":digest_hex,"result":"started","escalation":req.escalation.clone(),"reason":reason}),
             )?;
             let value = result_value(ExecStartResult {
                 decision: Decision::Run,
                 session_id,
                 sandbox_level: app.sandbox_level,
                 approval_id: None,
+                trace_id: Some(trace_id.clone()),
             })?;
             response(app, id, Some(value), None)?;
             run_session(
@@ -1108,6 +1371,7 @@ fn exec_start(app: &App, id: u64, req: ExecStartRequest) -> Result<(), ExecdErro
                 req.pty,
                 None,
                 req.escalation,
+                Some(trace_id),
             );
         }
         PolicyDecision::NeedsApproval {
@@ -1124,6 +1388,7 @@ fn exec_start(app: &App, id: u64, req: ExecStartRequest) -> Result<(), ExecdErro
                 escalation: req.escalation.clone(),
                 nonce,
                 expires_at,
+                trace_id: Some(trace_id.clone()),
             };
             let pending = Pending {
                 timeout_ms: req.timeout_ms,
@@ -1137,6 +1402,7 @@ fn exec_start(app: &App, id: u64, req: ExecStartRequest) -> Result<(), ExecdErro
                 consumed_at: None,
                 pty: req.pty,
                 schedule: None,
+                trace_id: Some(trace_id.clone()),
             };
             let meta = make_meta(
                 app,
@@ -1149,6 +1415,7 @@ fn exec_start(app: &App, id: u64, req: ExecStartRequest) -> Result<(), ExecdErro
                 Some(approval_id.clone()),
                 reason.clone(),
                 pending.pty.is_some(),
+                Some(trace_id.clone()),
             );
             write_session_meta(app, &meta)?;
             let pty_audit = pending
@@ -1162,18 +1429,19 @@ fn exec_start(app: &App, id: u64, req: ExecStartRequest) -> Result<(), ExecdErro
             audit_write(
                 app,
                 "decision",
-                json!({"session_id":session_id,"decision":"needs_approval","approval_id":approval_id,"nonce":nonce,"escalation":req.escalation.clone(),"reason":reason,"pty":pty_audit.clone()}),
+                json!({"trace_id":trace_id,"session_id":session_id,"decision":"needs_approval","approval_id":approval_id,"nonce":nonce,"escalation":req.escalation.clone(),"reason":reason,"pty":pty_audit.clone()}),
             )?;
             audit_write(
                 app,
                 "approval",
-                json!({"session_id":session_id,"approval_id":approval_id,"result":"requested","pty":pty_audit}),
+                json!({"trace_id":trace_id,"session_id":session_id,"approval_id":approval_id,"result":"requested","pty":pty_audit}),
             )?;
             let value = result_value(ExecStartResult {
                 decision: Decision::NeedsApproval,
                 session_id,
                 sandbox_level: app.sandbox_level,
                 approval_id: Some(approval_id.clone()),
+                trace_id: Some(trace_id.clone()),
             })?;
             response(app, id, Some(value), None)?;
             let pending = app
@@ -1197,6 +1465,7 @@ fn exec_start(app: &App, id: u64, req: ExecStartRequest) -> Result<(), ExecdErro
                     "escalation": request.escalation,
                     "nonce": request.nonce,
                     "expires_at": request.expires_at,
+                    "trace_id": request.trace_id,
                 }),
             )?;
         }
@@ -1206,6 +1475,8 @@ fn exec_start(app: &App, id: u64, req: ExecStartRequest) -> Result<(), ExecdErro
 }
 
 fn approval_response(app: &App, id: u64, resp: ApprovalResponse) -> Result<(), ExecdError> {
+    // 授权按「密钥材料」判定，key_id 只是标签：客户端在 UI 与 e2e 下用的是不同
+    // Secure Enclave key，硬按 id 匹配会把合法签名判成 unknown_key（-32021）。
     let decode = |b64: &str| {
         STANDARD
             .decode(b64)
@@ -1257,6 +1528,7 @@ fn approval_response(app: &App, id: u64, resp: ApprovalResponse) -> Result<(), E
         )?;
         return error(app, id, E_SIG, "unknown approval id");
     };
+    let trace_id = pending.request.trace_id.clone();
     app.pending
         .lock()
         .map_err(|_| ExecdError::Config("pending lock poisoned".into()))?
@@ -1275,12 +1547,14 @@ fn approval_response(app: &App, id: u64, resp: ApprovalResponse) -> Result<(), E
         escalation: pending.request.escalation.clone(),
         nonce: pending.request.nonce,
         expires_at: pending.request.expires_at,
+        // trace_id is intentionally excluded from ApprovalRequest/digest inputs.
     };
     let verification = {
         let mut used = app
             .used_nonces
             .lock()
             .map_err(|_| ExecdError::Config("nonce lock poisoned".into()))?;
+        // 只在签名验证通过时才提交 nonce，避免试错污染的 key 消耗掉重放保护。
         let mut outcome = Err(ipad_policy::VerifyError::BadSignature);
         let mut verified_device = None;
         let mut device_mismatch = false;
@@ -1324,7 +1598,7 @@ fn approval_response(app: &App, id: u64, resp: ApprovalResponse) -> Result<(), E
         audit_write(
             app,
             "approval",
-            json!({"approval_id":resp.approval_id,"result":"rejected","reason":if *device_mismatch { "device_mismatch".to_owned() } else { reason.to_string() }}),
+            json!({"trace_id":trace_id,"approval_id":resp.approval_id,"result":"rejected","reason":if *device_mismatch { "device_mismatch".to_owned() } else { reason.to_string() }}),
         )?;
         if *device_mismatch {
             return error(
@@ -1350,14 +1624,14 @@ fn approval_response(app: &App, id: u64, resp: ApprovalResponse) -> Result<(), E
         audit_write(
             app,
             "approval",
-            json!({"approval_id":resp.approval_id,"result":"rejected","reason":"DigestMismatch"}),
+            json!({"trace_id":trace_id,"approval_id":resp.approval_id,"result":"rejected","reason":"DigestMismatch"}),
         )?;
         return error(app, id, E_SIG, "DigestMismatch");
     }
     audit_write(
         app,
         "approval",
-        json!({"approval_id":resp.approval_id,"result":"approved","key_id":resp.key_id,"nonce":resp.nonce}),
+        json!({"trace_id":trace_id,"approval_id":resp.approval_id,"result":"approved","key_id":resp.key_id,"nonce":resp.nonce}),
     )?;
     if let Some(schedule_req) = pending.schedule.clone() {
         return approve_schedule(app, id, pending, schedule_req, resp);
@@ -1373,7 +1647,7 @@ fn approval_response(app: &App, id: u64, resp: ApprovalResponse) -> Result<(), E
             audit_write(
                 app,
                 "decision",
-                json!({"session_id":session_id,"decision":"busy","escalation":pending.request.escalation.clone()}),
+                json!({"trace_id":trace_id,"session_id":session_id,"decision":"busy","escalation":pending.request.escalation.clone()}),
             )?;
             return error(app, id, E_BUSY, "maximum concurrent sessions reached");
         }
@@ -1382,7 +1656,7 @@ fn approval_response(app: &App, id: u64, resp: ApprovalResponse) -> Result<(), E
     audit_write(
         app,
         "execution",
-        json!({"session_id":session_id,"result":"started","escalation":pending.request.escalation.clone()}),
+        json!({"trace_id":trace_id,"session_id":session_id,"result":"started","escalation":pending.request.escalation.clone()}),
     )?;
     let run_id = Uuid::new_v4();
     if script_digest(&pending.script) != pending.request.script_sha256 {
@@ -1393,7 +1667,7 @@ fn approval_response(app: &App, id: u64, resp: ApprovalResponse) -> Result<(), E
         audit_write(
             app,
             "execution",
-            json!({"session_id":session_id,"result":"rejected","reason":"digest_mismatch"}),
+            json!({"trace_id":trace_id,"session_id":session_id,"result":"rejected","reason":"digest_mismatch"}),
         )?;
         return error(app, id, E_SIG, "DigestMismatch");
     }
@@ -1405,13 +1679,13 @@ fn approval_response(app: &App, id: u64, resp: ApprovalResponse) -> Result<(), E
     audit_write(
         app,
         "execution",
-        json!({"session_id":session_id,"run_id":run_id,"script_sha256":pending.request.script_sha256,"result":"started","escalation":pending.request.escalation.clone()}),
+        json!({"trace_id":trace_id,"session_id":session_id,"run_id":run_id,"script_sha256":pending.request.script_sha256,"result":"started","escalation":pending.request.escalation.clone()}),
     )?;
     response(
         app,
         id,
         Some(
-            json!({"decision":"run","session_id":session_id,"sandbox_level":app.sandbox_level,"approval_id":resp.approval_id}),
+            json!({"decision":"run","session_id":session_id,"sandbox_level":app.sandbox_level,"approval_id":resp.approval_id,"trace_id":pending.request.trace_id}),
         ),
         None,
     )?;
@@ -1425,6 +1699,7 @@ fn approval_response(app: &App, id: u64, resp: ApprovalResponse) -> Result<(), E
         pending.pty,
         Some(resp.approval_id.clone()),
         pending.request.escalation,
+        pending.request.trace_id,
     );
     Ok(())
 }
@@ -1438,6 +1713,8 @@ fn schedule_create(app: &App, id: u64, params: Value) -> Result<(), ExecdError> 
         #[serde(default)]
         escalation: Vec<String>,
         schedule: ScheduleSpec,
+        #[serde(default)]
+        trace_id: Option<String>,
     }
     let req: Request = match serde_json::from_value(params) {
         Ok(req) => req,
@@ -1445,6 +1722,18 @@ fn schedule_create(app: &App, id: u64, params: Value) -> Result<(), ExecdError> 
             return error(app, id, E_INTERNAL, &format!("bad_params: {parse_error}"))
         }
     };
+    if req
+        .trace_id
+        .as_deref()
+        .is_some_and(|trace_id| !valid_trace_id(trace_id))
+    {
+        return error(
+            app,
+            id,
+            E_TRACE_INVALID,
+            "trace_id must be 32 lowercase hexadecimal characters",
+        );
+    }
     if let Err(message) = schedule::validate_spec(&req.schedule) {
         return error(app, id, E_POLICY_DENIED, &message);
     }
@@ -1502,12 +1791,14 @@ fn schedule_create(app: &App, id: u64, params: Value) -> Result<(), ExecdError> 
         escalation: req.escalation.clone(),
         nonce,
         expires_at,
+        trace_id: req.trace_id.clone(),
     };
     let sched = PendingSchedule {
         id: format!("sc-{}", Uuid::new_v4().simple()),
         name: req.name,
         script_b64: req.script_b64,
         schedule: req.schedule,
+        origin_trace_id: req.trace_id.clone(),
     };
     let pending = Pending {
         request: approval.clone(),
@@ -1521,6 +1812,7 @@ fn schedule_create(app: &App, id: u64, params: Value) -> Result<(), ExecdError> 
         consumed_at: None,
         pty: None,
         schedule: Some(sched),
+        trace_id: req.trace_id.clone(),
     };
     app.pending
         .lock()
@@ -1545,6 +1837,7 @@ fn schedule_create(app: &App, id: u64, params: Value) -> Result<(), ExecdError> 
             "approval_id":approval.approval_id,"session_id":pending.session_id,"device_id":approval.device_id,
             "script_sha256":approval.script_sha256,"mode":"script","cwd":approval.cwd,
             "escalation":approval.escalation,"nonce":approval.nonce,"expires_at":approval.expires_at,
+            "trace_id":approval.trace_id,
             "schedule_name":pending.schedule.as_ref().map(|value|&value.name),"schedule":pending.schedule.as_ref().map(|value|&value.schedule)
         }),
     )
@@ -1586,6 +1879,7 @@ fn approve_schedule(
         pending.request.device_id.clone(),
         evidence,
     );
+    record.origin_trace_id = schedule_req.origin_trace_id.clone();
     let home = app
         .state
         .parent()
@@ -1606,7 +1900,7 @@ fn approve_schedule(
             audit_write(
                 app,
                 "schedule_registration_failed",
-                json!({"schedule_id":record.id,"approval_id":record.approval.approval_id,"error":registration_error.to_string()}),
+                json!({"trace_id":record.origin_trace_id,"schedule_id":record.id,"approval_id":record.approval.approval_id,"error":registration_error.to_string()}),
             )?;
             return error(
                 app,
@@ -1620,7 +1914,7 @@ fn approve_schedule(
     audit_write(
         app,
         "schedule_created",
-        json!({"schedule_id":record.id,"approval_id":record.approval.approval_id,"script_sha256":record.script_sha256,"registration":record.registration.kind}),
+        json!({"trace_id":record.origin_trace_id,"schedule_id":record.id,"approval_id":record.approval.approval_id,"script_sha256":record.script_sha256,"registration":record.registration.kind}),
     )?;
     response(
         app,
@@ -1860,16 +2154,38 @@ fn run_schedule_cli(id: &str, home: &Path) -> Result<(), ExecdError> {
         }
     }
     let app = build_silent_app(home, chain)?;
+    let trace_id = loop {
+        let trace_id = fresh_trace_id(&app)?;
+        if record.origin_trace_id.as_deref() != Some(trace_id.as_str()) {
+            break trace_id;
+        }
+    };
     if script_digest(&script) != record.script_sha256 {
         audit_write(
             &app,
             "schedule_hash_mismatch",
-            json!({"schedule_id":record.id,"approval_id":record.approval.approval_id,"expected":record.script_sha256,"actual":script_digest(&script)}),
+            json!({"trace_id":trace_id,"schedule_id":record.id,"approval_id":record.approval.approval_id,"expected":record.script_sha256,"actual":script_digest(&script)}),
         )?;
         return Err(ExecdError::Config("schedule script hash mismatch".into()));
     }
     let session_id = Uuid::new_v4();
+    append_trace_binding(&app, &trace_id, &record.script_sha256, session_id)?;
     let started = now();
+    let bash = resolve_bash().map_err(|error| ExecdError::Config(error.to_string()))?;
+    let meta = make_meta(
+        &app,
+        &bash,
+        session_id,
+        &script,
+        &record.cwd,
+        ExecMode::Script,
+        "scheduled",
+        Some(record.approval.approval_id.clone()),
+        None,
+        false,
+        Some(trace_id.clone()),
+    );
+    write_session_meta(&app, &meta)?;
     let output_root = home
         .join("schedules")
         .join(id)
@@ -1904,7 +2220,7 @@ fn run_schedule_cli(id: &str, home: &Path) -> Result<(), ExecdError> {
     )?;
     let truncated = output_truncated || stdout.1 || stderr.1;
     let ended = now();
-    let run = json!({"exit_code":code,"duration_ms":duration,"stdout_tail":tail_string(&stdout.0),"stderr_tail":tail_string(&stderr.0),"truncated":truncated,"approval_id":record.approval.approval_id,"ended_at":ended,"started_at":started});
+    let run = json!({"trace_id":trace_id,"session_id":session_id,"schedule_id":id,"exit_code":code,"duration_ms":duration,"stdout_tail":tail_string(&stdout.0),"stderr_tail":tail_string(&stderr.0),"truncated":truncated,"approval_id":record.approval.approval_id,"ended_at":ended,"started_at":started});
     let runs = home.join("schedules").join(id).join("runs");
     fs::create_dir_all(&runs)?;
     #[cfg(unix)]
@@ -1922,7 +2238,7 @@ fn run_schedule_cli(id: &str, home: &Path) -> Result<(), ExecdError> {
     audit_write(
         &app,
         "schedule_run",
-        json!({"schedule_id":id,"approval_id":record.approval.approval_id,"code":code,"duration_ms":duration}),
+        json!({"trace_id":trace_id,"session_id":session_id,"schedule_id":id,"approval_id":record.approval.approval_id,"code":code,"duration_ms":duration}),
     )?;
     println!(
         "{}",
@@ -2038,6 +2354,7 @@ fn run_session(
     pty: Option<PtyRequest>,
     approval_id: Option<String>,
     escalation: Vec<String>,
+    trace_id: Option<String>,
 ) {
     let app_for_task = app.clone();
     tokio::task::spawn_blocking(move || {
@@ -2059,6 +2376,9 @@ fn run_session(
             }) => {
                 let buffers = app.buffers.lock().ok();
                 let meta = read_meta(&app, session_id);
+                if meta.as_ref().and_then(|meta| meta.trace_id.as_deref()) != trace_id.as_deref() {
+                    log_warn!("session trace_id changed unexpectedly session={session_id}");
+                }
                 let truncated = !meta.as_ref().is_some_and(|meta| meta.detachable)
                     && spill_exists(&app, session_id);
                 let last_seq = buffers
@@ -2078,7 +2398,7 @@ fn run_session(
                     let _ = audit_write(
                         &app,
                         "output_drain_timeout",
-                        json!({"session_id":session_id,"timeout_ms":OUTPUT_DRAIN_TIMEOUT.as_millis()}),
+                        json!({"trace_id":trace_id,"session_id":session_id,"timeout_ms":OUTPUT_DRAIN_TIMEOUT.as_millis()}),
                     );
                 }
                 let stdout_offset = app
@@ -2098,7 +2418,7 @@ fn run_session(
                 } else {
                     last_seq
                 };
-                let exit = json!({"session_id":session_id,"code":code,"timed_out":timed_out,"last_seq":last_seq,"stdout_offset":stdout_offset,"stderr_offset":stderr_offset,"duration_ms":duration,"sandbox_denied":[],"truncated":output_truncated || truncated || (!meta.as_ref().is_some_and(|meta| meta.detachable) && spill_present),"detachable":meta.as_ref().is_some_and(|meta| meta.detachable),"pty":meta.as_ref().is_some_and(|meta| meta.pty)});
+                let exit = json!({"trace_id":trace_id,"session_id":session_id,"code":code,"timed_out":timed_out,"last_seq":last_seq,"stdout_offset":stdout_offset,"stderr_offset":stderr_offset,"duration_ms":duration,"sandbox_denied":[],"truncated":output_truncated || truncated || (!meta.as_ref().is_some_and(|meta| meta.detachable) && spill_present),"detachable":meta.as_ref().is_some_and(|meta| meta.detachable),"pty":meta.as_ref().is_some_and(|meta| meta.pty)});
                 let mut exit = exit;
                 if let Some(object) = exit.as_object_mut() {
                     object.insert("ended_at".into(), Value::from(now()));
@@ -2113,7 +2433,7 @@ fn run_session(
                 let _ = audit_write(
                     &app,
                     "execution",
-                    json!({"session_id":session_id,"result":"exit","code":code,"duration_ms":duration,"output_truncated":output_truncated,"escalation":escalation}),
+                    json!({"trace_id":trace_id,"session_id":session_id,"result":"exit","code":code,"duration_ms":duration,"output_truncated":output_truncated,"escalation":escalation}),
                 );
                 let exit_text = serde_json::to_string(
                     &json!({"jsonrpc":"2.0","method":"exec.exit","params":exit}),
@@ -2127,7 +2447,7 @@ fn run_session(
             Err(error) => {
                 log_warn!("execution failed: {error}");
                 let meta = read_meta(&app, session_id);
-                let exit = json!({"session_id":session_id,"code":127,"timed_out":false,"reason":error.to_string(),"last_seq":0,"duration_ms":0,"sandbox_denied":[],"truncated":false,"detachable":meta.as_ref().is_some_and(|meta| meta.detachable),"pty":meta.as_ref().is_some_and(|meta| meta.pty),"ended_at":now()});
+                let exit = json!({"trace_id":trace_id,"session_id":session_id,"code":127,"timed_out":false,"reason":error.to_string(),"last_seq":0,"duration_ms":0,"sandbox_denied":[],"truncated":false,"detachable":meta.as_ref().is_some_and(|meta| meta.detachable),"pty":meta.as_ref().is_some_and(|meta| meta.pty),"ended_at":now()});
                 let _ = fs::write(
                     session_dir(&app, session_id).join("exit.json"),
                     serde_json::to_vec(&exit).unwrap_or_default(),
@@ -2137,7 +2457,7 @@ fn run_session(
                 let _ = audit_write(
                     &app,
                     "execution",
-                    json!({"session_id":session_id,"run_id":run_id,"script_sha256":script_digest(&script),"result":"spawn_error","reason":error.to_string(),"escalation":escalation}),
+                    json!({"trace_id":trace_id,"session_id":session_id,"run_id":run_id,"script_sha256":script_digest(&script),"result":"spawn_error","reason":error.to_string(),"escalation":escalation}),
                 );
             }
         }
@@ -3092,6 +3412,7 @@ fn handle_request(app: &App, request: RpcRequest) -> Result<(), ExecdError> {
                     ro_tools: app.config.ro_tools.clone(),
                     network_deny: true,
                     exec_timeout: true,
+                    trace_id: true,
                 },
             };
             response(app, request.id, Some(result_value(hello)?), None)
@@ -3380,7 +3701,7 @@ fn read_meta_from_root(root: &Path, session_id: Uuid) -> Option<SessionMeta> {
 }
 
 fn usage() {
-    eprintln!("usage: ipad-execd --stdio [--config PATH] | init --pubkey BASE64 --device-id ID --config PATH [--ro-script PATH] | revoke --config PATH | audit verify --audit PATH | run-schedule --id <id> [--home DIR] | schedule repair [--home DIR] | --version");
+    eprintln!("usage: ipad-execd --stdio [--config PATH] | init --pubkey BASE64 --device-id ID --config PATH [--ro-script PATH] | revoke --config PATH | audit verify --audit PATH | trace show <trace_id> [--home DIR] | run-schedule --id <id> [--home DIR] | schedule repair [--home DIR] | --version");
 }
 
 fn audit_verify(path: &Path) -> Result<bool, ExecdError> {
@@ -3412,6 +3733,36 @@ fn run_cli() -> Result<(), ExecdError> {
         return Ok(());
     }
     match args.first().map(String::as_str) {
+        Some("trace") if args.get(1).map(String::as_str) == Some("show") => {
+            let Some(trace_id) = args.get(2).filter(|value| !value.starts_with('-')) else {
+                return Err(ExecdError::Config(
+                    "usage: ipad-execd trace show <trace_id> [--home DIR]".into(),
+                ));
+            };
+            let home = match &args[3..] {
+                [] => home_dir().join(".ipad-execd"),
+                [flag, dir] if flag == "--home" && !dir.starts_with('-') => PathBuf::from(dir),
+                _ => {
+                    return Err(ExecdError::Config(
+                        "usage: ipad-execd trace show <trace_id> [--home DIR]".into(),
+                    ))
+                }
+            };
+            if !valid_trace_id(trace_id) {
+                println!(
+                    "{}",
+                    json!({"error":"trace_id must be 32 lowercase hexadecimal characters"})
+                );
+                std::process::exit(2);
+            }
+            let output = trace_show_value(&home, trace_id)?;
+            println!(
+                "{}",
+                serde_json::to_string(&output)
+                    .map_err(|error| ExecdError::Config(error.to_string()))?
+            );
+            Ok(())
+        }
         Some("run-schedule") => {
             let value = |name: &str| {
                 args.iter()
@@ -3526,6 +3877,8 @@ fn run_cli() -> Result<(), ExecdError> {
                     "authorized_clients".to_owned(),
                     toml::Value::Array(vec![toml::Value::Table(
                         [
+                            // key_id 必须和客户端 hello / approval.response 里报的 id 一致，
+                            // 否则审批时会以 "unknown approval key" 被拒。App 报的是设备密钥 id。
                             (
                                 "key_id".to_owned(),
                                 toml::Value::String(device_id_for_key.clone()),
@@ -3663,6 +4016,27 @@ mod tests {
         assert_eq!(outcome, Err(VerifyError::Expired));
     }
 
+    #[test]
+    fn legacy_pending_and_schedule_json_remain_deserializable() {
+        let pending: Value = json!({
+            "approval_id": {"timeout_ms":1,"request":{"approval_id":"ap","device_id":"d",
+                "script_sha256":"00","mode":"script","cwd":"/tmp","escalation":[],
+                "nonce":1,"expires_at":2},"script":[],"cwd":"/tmp","mode":"script",
+                "session_id":"00000000-0000-0000-0000-000000000001","pty":null,
+                "created_at":0,"status":"pending"}
+        });
+        let parsed: HashMap<String, Pending> = serde_json::from_value(pending).unwrap();
+        assert_eq!(parsed["approval_id"].request.trace_id, None);
+
+        let schedule = json!({"id":"sc-abc","name":"old","script_sha256":"00",
+            "script_b64":"","cwd":"/tmp","escalation":[],"schedule":{"kind":"hourly"},
+            "enabled":false,"created_at":0,"created_by":{"device_id":"d","key_id":"k"},
+            "approval":{"approval_id":"a","key_id":"k","nonce":0,"expires_at":0,"sig_b64":"","shown":true},
+            "registration":{"kind":"pending","unit":""}});
+        let parsed: ScheduleRecord = serde_json::from_value(schedule).unwrap();
+        assert_eq!(parsed.origin_trace_id, None);
+    }
+
     pub(super) fn test_app(root: &Path) -> App {
         fs::create_dir_all(root.join("state/runs")).unwrap();
         fs::create_dir_all(root.join("state/sessions")).unwrap();
@@ -3757,6 +4131,7 @@ mod tests {
                 kind: "mock".into(),
                 unit: "u".into(),
             },
+            origin_trace_id: None,
         };
         schedule::store_schedule(&root, &record).unwrap();
         fs::create_dir_all(root.join("state")).unwrap();
@@ -3773,6 +4148,72 @@ mod tests {
             )
         });
         assert!(audit.contains("schedule_hash_mismatch"), "{audit}");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn schedule_fires_create_distinct_trace_ids_in_run_audit_and_session_meta() {
+        let root = std::env::temp_dir().join(format!("ipad-schedule-trace-{}", Uuid::new_v4()));
+        let _app = test_app(&root);
+        let script = b"printf scheduled-trace";
+        let record = ScheduleRecord {
+            id: "sc-f00d".into(),
+            name: "trace".into(),
+            script_sha256: script_digest(script),
+            script_b64: STANDARD.encode(script),
+            cwd: "/tmp".into(),
+            escalation: vec![],
+            schedule: ScheduleSpec::Hourly,
+            enabled: true,
+            created_at: 0,
+            created_by: CreatedBy {
+                device_id: "d".into(),
+                key_id: "k".into(),
+            },
+            approval: ApprovalEvidence {
+                approval_id: "ap-trace".into(),
+                key_id: "k".into(),
+                nonce: 0,
+                expires_at: 0,
+                sig_b64: "".into(),
+                shown: true,
+            },
+            registration: ScheduleRegistration {
+                kind: "mock".into(),
+                unit: "u".into(),
+            },
+            origin_trace_id: Some("11111111111111111111111111111111".into()),
+        };
+        schedule::store_schedule(&root, &record).unwrap();
+        fs::create_dir_all(root.join("state")).unwrap();
+        run_schedule_cli(&record.id, &root).unwrap();
+        run_schedule_cli(&record.id, &root).unwrap();
+        let runs = fs::read_dir(root.join("schedules/sc-f00d/runs"))
+            .unwrap()
+            .flatten()
+            .filter_map(|entry| serde_json::from_slice::<Value>(&fs::read(entry.path()).ok()?).ok())
+            .collect::<Vec<_>>();
+        assert_eq!(runs.len(), 2);
+        let first = runs[0]["trace_id"].as_str().unwrap();
+        let second = runs[1]["trace_id"].as_str().unwrap();
+        assert!(valid_trace_id(first) && valid_trace_id(second));
+        assert_ne!(first, second);
+        assert_ne!(first, record.origin_trace_id.as_deref().unwrap());
+        let audit: Vec<Value> = fs::read_to_string(root.join("state/audit.jsonl"))
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        for trace_id in [first, second] {
+            assert!(audit
+                .iter()
+                .any(|entry| entry["event"] == "schedule_run" && entry["trace_id"] == trace_id));
+            assert!(trace_show_value(&root, trace_id)
+                .unwrap()
+                .sessions
+                .iter()
+                .any(|meta| meta["trace_id"] == trace_id));
+        }
         let _ = fs::remove_dir_all(root);
     }
 }

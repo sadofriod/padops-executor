@@ -116,12 +116,12 @@ fn frame_rejects_unknown_type_bad_stream_and_invalid_utf8() {
 fn golden_input() -> ApprovalDigestInput {
     ApprovalDigestInput {
         approval_id: "ap-9".to_owned(),
-        device_id: "device-example".to_owned(),
+        device_id: "pi4-home".to_owned(),
         script_sha256: "00".repeat(32),
         shown: true,
         mode: ExecMode::Script,
-        cwd: "/srv/example".to_owned(),
-        escalation: vec!["write:/etc/example/service.conf".to_owned()],
+        cwd: "/home/pi".to_owned(),
+        escalation: vec!["write:/etc/xray/config.json".to_owned()],
         nonce: 22,
         expires_at: 600,
         decision: ApprovalDecision::Once,
@@ -135,7 +135,62 @@ fn approval_digest_matches_golden_vector() {
     println!("approval_digest golden: {hex}");
     assert_eq!(
         hex,
-        "8894ddde95579f656db4512b093d303a32f6107e2ad67b9e63901c20df4dc6bc"
+        "bd156f40473c5fdfee2e5fd19ae6043daaa2d87b6aad1a6673b7fa92794a5169"
+    );
+}
+
+#[test]
+fn trace_id_protocol_fields_accept_legacy_and_traced_json() {
+    let legacy: ipad_proto::ExecStart = serde_json::from_value(serde_json::json!({
+        "session_id":"00000000-0000-0000-0000-000000000001",
+        "script_b64":"ZWNobw==","cwd":"/tmp","timeout_ms":1000,"mode":"script"
+    }))
+    .unwrap();
+    assert_eq!(legacy.trace_id, None);
+
+    let traced: ipad_proto::ExecStart = serde_json::from_value(serde_json::json!({
+        "session_id":"00000000-0000-0000-0000-000000000001",
+        "script_b64":"ZWNobw==","cwd":"/tmp","timeout_ms":1000,"mode":"script",
+        "trace_id":"0123456789abcdef0123456789abcdef"
+    }))
+    .unwrap();
+    assert_eq!(
+        traced.trace_id.as_deref(),
+        Some("0123456789abcdef0123456789abcdef")
+    );
+
+    let old_approval: ipad_proto::ApprovalRequest = serde_json::from_value(serde_json::json!({
+        "approval_id":"ap-1","device_id":"device","script_sha256":"00",
+        "mode":"script","cwd":"/tmp","escalation":[],"nonce":1,"expires_at":2
+    }))
+    .unwrap();
+    assert_eq!(old_approval.trace_id, None);
+    let old_caps: ipad_proto::Capabilities = serde_json::from_value(serde_json::json!({
+        "landlock_abi":0,"seccomp":false,"userns":false,"ro_tools":[]
+    }))
+    .unwrap();
+    assert!(!old_caps.trace_id);
+    assert_eq!(ipad_proto::E_TRACE_CONFLICT, -32023);
+    assert_eq!(ipad_proto::E_TRACE_INVALID, -32024);
+
+    // Trace identifiers are transport metadata; approval response/signature and digest stay fixed.
+    assert!(!serde_json::to_value(ipad_proto::ApprovalResponse {
+        approval_id: "ap-1".into(),
+        decision: ApprovalDecision::Once,
+        script_sha256: "00".into(),
+        shown: true,
+        nonce: 1,
+        expires_at: 2,
+        key_id: "key".into(),
+        sig_b64: "AA==".into()
+    })
+    .unwrap()
+    .as_object()
+    .unwrap()
+    .contains_key("trace_id"));
+    assert_eq!(
+        digest_hex(approval_digest(&golden_input())),
+        "bd156f40473c5fdfee2e5fd19ae6043daaa2d87b6aad1a6673b7fa92794a5169"
     );
 }
 
@@ -145,7 +200,7 @@ fn approval_signature_double_hash_vector_is_stable() {
     let digest_hex_value = digest_hex(digest);
     assert_eq!(
         digest_hex_value,
-        "8894ddde95579f656db4512b093d303a32f6107e2ad67b9e63901c20df4dc6bc"
+        "bd156f40473c5fdfee2e5fd19ae6043daaa2d87b6aad1a6673b7fa92794a5169"
     );
 
     // The client signs SHA256(approval_digest); the daemon hashes once more
@@ -154,7 +209,7 @@ fn approval_signature_double_hash_vector_is_stable() {
     let signed_digest = Sha256::digest(digest);
     assert_eq!(
         digest_hex(signed_digest.into()),
-        "77603ec86190d87cfb76c517849cfc5188c1492bed79cedeac5d1c33552949a3"
+        "05665e081bbe052ce906e870e347be8c4a5c5d7063da2dacc1f18562e6904e79"
     );
 }
 
@@ -167,11 +222,11 @@ fn approval_digest_is_canonical_and_distinguishes_null_from_empty() {
         decision: ApprovalDecision::Once,
         expires_at: 600,
         nonce: 22,
-        escalation: vec!["write:/etc/example/service.conf".to_owned()],
-        cwd: "/srv/example".to_owned(),
+        escalation: vec!["write:/etc/xray/config.json".to_owned()],
+        cwd: "/home/pi".to_owned(),
         mode: ExecMode::Script,
         script_sha256: "00".repeat(32),
-        device_id: "device-example".to_owned(),
+        device_id: "pi4-home".to_owned(),
         approval_id: "ap-9".to_owned(),
     };
     assert_eq!(approval_digest(&input), approval_digest(&reordered));

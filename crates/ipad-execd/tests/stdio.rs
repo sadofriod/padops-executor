@@ -312,6 +312,12 @@ fn exec_params(session: Uuid, script: &[u8]) -> Value {
     })
 }
 
+fn exec_params_with_trace(session: Uuid, script: &[u8], trace_id: &str) -> Value {
+    let mut params = exec_params(session, script);
+    params["trace_id"] = json!(trace_id);
+    params
+}
+
 fn exec_params_with_escalation(session: Uuid, script: &[u8], escalation: &[&str]) -> Value {
     let mut params = exec_params(session, script);
     params["escalation"] = json!(escalation);
@@ -945,12 +951,15 @@ fn approval_is_signed_consumed_and_replay_is_rejected_with_e_sig() {
     assert_eq!(notification["params"]["approval_id"], approval_id);
     assert_eq!(notification["params"]["session_id"], session.to_string());
     assert_eq!(notification["params"]["script_sha256"], sha_hex(script));
+    let trace_id = result["result"]["trace_id"].as_str().unwrap();
+    assert_eq!(notification["params"]["trace_id"], trace_id);
     assert_eq!(notification["params"]["mode"], "script");
     assert_eq!(notification["params"]["cwd"], "/tmp");
     assert_eq!(notification["params"]["escalation"], json!([]));
     eprintln!("real approval.request: {}", notification);
     let (approved, replay) = approval_response(&mut daemon, &key, &notification, false);
     assert_eq!(approved["result"]["decision"], "run");
+    assert_eq!(approved["result"]["trace_id"], trace_id);
     let (exit, output) = collect_exit(&mut daemon, session);
     assert_eq!(exit["code"], 0);
     assert_eq!(output, b"approved-output\n");
@@ -1241,6 +1250,8 @@ fn pty_session_survives_approval_roundtrip() {
     assert_eq!(exit["code"], 0);
     assert_eq!(exit["pty"], true);
     let output = String::from_utf8_lossy(&output).replace("\r\n", "\n");
+    // PTY 可用的判据：shell 回显了命令，并且输出里有一行是纯数字（`id -u` 的结果）。
+    // 不断言具体 uid / 具体提示符：测试账号与镜像的 PS1 各不相同。
     let has_uid_line = output
         .lines()
         .any(|line| line.trim().parse::<u32>().is_ok());
@@ -1547,6 +1558,207 @@ fn audit_list_returns_entries_newest_first_and_pages() {
     assert_eq!(second_page["entries"].as_array().unwrap().len(), 1);
     assert_eq!(second_page["entries"][0]["seq"], 1);
     assert_eq!(second_page["next_before_seq"], Value::Null);
+    daemon.shutdown();
+}
+
+#[test]
+fn audit_list_trace_filter_applies_before_total_and_pagination() {
+    let mut daemon = start_daemon("audit-list-trace-filter", &[], None);
+    let trace_id = "ffeeddccbbaa99887766554433221100";
+    let mut chain = AuditChain::new();
+    let lines = [
+        chain.append(&json!({"event":"one","trace_id":trace_id,"ts":1})),
+        chain
+            .append(&json!({"event":"other","trace_id":"00000000000000000000000000000000","ts":2})),
+        chain.append(&json!({"event":"two","trace_id":trace_id,"ts":3})),
+    ];
+    fs::write(daemon.state.join("audit.jsonl"), lines.join("\n") + "\n").unwrap();
+    daemon.send(1, "audit.list", json!({"trace_id":trace_id,"limit":1}));
+    let first = daemon.read_control()["result"].clone();
+    assert_eq!(first["total"], 2);
+    assert_eq!(first["entries"].as_array().unwrap().len(), 1);
+    assert_eq!(first["entries"][0]["event"], "two");
+    assert_eq!(first["next_before_seq"], 3);
+    daemon.shutdown();
+}
+
+#[test]
+fn exec_trace_id_is_bound_returned_and_propagated_to_audit_and_session_meta() {
+    let script = b"printf trace";
+    let trace_id = "1234567890abcdef1234567890abcdef";
+    let mut daemon = start_daemon("trace-allowlisted", &[sha_hex(script)], None);
+    let session = Uuid::new_v4();
+    daemon.send(
+        1,
+        "exec.start",
+        exec_params_with_trace(session, script, trace_id),
+    );
+    let response = daemon.read_control();
+    assert_eq!(response["result"]["trace_id"], trace_id);
+    let _ = collect_exit(&mut daemon, session);
+    let meta: Value = serde_json::from_slice(
+        &fs::read(
+            daemon
+                .state
+                .join("sessions")
+                .join(session.to_string())
+                .join("meta.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(meta["trace_id"], trace_id);
+    let bindings: Vec<Value> = fs::read_to_string(daemon.state.join("traces.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(bindings.len(), 1);
+    assert_eq!(bindings[0]["trace_id"], trace_id);
+    assert_eq!(bindings[0]["script_sha256"], sha_hex(script));
+    let audit: Vec<Value> = fs::read_to_string(daemon.state.join("audit.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert!(audit
+        .iter()
+        .filter(|entry| entry["session_id"] == session.to_string())
+        .all(|entry| entry["trace_id"] == trace_id));
+    assert!(audit
+        .iter()
+        .any(|entry| entry["event"] == "execution" && entry["result"] == "exit"));
+    daemon.shutdown();
+}
+
+#[test]
+fn exec_trace_generates_valid_id_for_legacy_request() {
+    let script = b"printf legacy-trace";
+    let mut daemon = start_daemon("trace-generated", &[sha_hex(script)], None);
+    let session = Uuid::new_v4();
+    let response = exec_start(&mut daemon, 1, session, script);
+    let trace_id = response["result"]["trace_id"].as_str().unwrap();
+    assert!(valid_trace_test(trace_id));
+    let _ = collect_exit(&mut daemon, session);
+    daemon.shutdown();
+}
+
+fn valid_trace_test(trace_id: &str) -> bool {
+    trace_id.len() == 32
+        && trace_id
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+#[test]
+fn invalid_exec_trace_has_no_session_or_binding_side_effects() {
+    let script = b"printf invalid-trace";
+    let mut daemon = start_daemon("trace-invalid", &[sha_hex(script)], None);
+    let session = Uuid::new_v4();
+    daemon.send(
+        1,
+        "exec.start",
+        exec_params_with_trace(session, script, "ABC"),
+    );
+    let response = daemon.read_control();
+    assert_eq!(response["error"]["code"], ipad_proto::E_TRACE_INVALID);
+    assert!(!daemon
+        .state
+        .join("sessions")
+        .join(session.to_string())
+        .exists());
+    assert!(!daemon.state.join("traces.jsonl").exists());
+    daemon.shutdown();
+}
+
+#[test]
+fn trace_conflict_is_denied_and_same_script_retry_is_allowed() {
+    let script = b"printf trace-retry";
+    let trace_id = "abcdef0123456789abcdef0123456789";
+    let mut daemon = start_daemon("trace-conflict", &[sha_hex(script)], None);
+    let first = Uuid::new_v4();
+    daemon.send(
+        1,
+        "exec.start",
+        exec_params_with_trace(first, script, trace_id),
+    );
+    let started = daemon.read_control();
+    assert_eq!(started["result"]["trace_id"], trace_id);
+    let _ = collect_exit(&mut daemon, first);
+
+    let retry = Uuid::new_v4();
+    daemon.send(
+        2,
+        "exec.start",
+        exec_params_with_trace(retry, script, trace_id),
+    );
+    let retried = daemon.read_control();
+    assert_eq!(retried["result"]["trace_id"], trace_id);
+    let _ = collect_exit(&mut daemon, retry);
+
+    let conflict_session = Uuid::new_v4();
+    daemon.send(
+        3,
+        "exec.start",
+        exec_params_with_trace(conflict_session, b"printf other", trace_id),
+    );
+    let conflict = daemon.read_control();
+    assert_eq!(conflict["error"]["code"], ipad_proto::E_TRACE_CONFLICT);
+    assert!(!daemon
+        .state
+        .join("sessions")
+        .join(conflict_session.to_string())
+        .exists());
+    let audit: Vec<Value> = fs::read_to_string(daemon.state.join("audit.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert!(audit.iter().any(|entry| entry["decision"] == "denied"
+        && entry["reason"] == "trace_conflict"
+        && entry["trace_id"] == trace_id));
+    daemon.shutdown();
+}
+
+#[test]
+fn audit_list_filters_trace_id_and_trace_show_is_read_only() {
+    let script = b"printf trace-show";
+    let trace_id = "00112233445566778899aabbccddeeff";
+    let mut daemon = start_daemon("trace-show", &[sha_hex(script)], None);
+    let session = Uuid::new_v4();
+    daemon.send(
+        1,
+        "exec.start",
+        exec_params_with_trace(session, script, trace_id),
+    );
+    let _ = daemon.read_control();
+    let _ = collect_exit(&mut daemon, session);
+    let audit_path = daemon.state.join("audit.jsonl");
+    let before = fs::read(&audit_path).unwrap();
+    daemon.send(2, "audit.list", json!({"trace_id":trace_id,"limit":100}));
+    let filtered = daemon.read_control()["result"].clone();
+    assert!(filtered["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|entry| entry["trace_id"] == trace_id));
+    assert!(filtered["total"].as_u64().unwrap() > 0);
+    assert_eq!(fs::read(&audit_path).unwrap(), before);
+    let root = daemon.state.parent().unwrap();
+    let output = Command::new(exec_binary())
+        .arg("trace")
+        .arg("show")
+        .arg(trace_id)
+        .arg("--home")
+        .arg(root)
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let timeline: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(!timeline["audit"].as_array().unwrap().is_empty());
+    assert_eq!(timeline["sessions"].as_array().unwrap().len(), 1);
+    assert_eq!(timeline["sessions"][0]["trace_id"], trace_id);
+    assert_eq!(fs::read(&audit_path).unwrap(), before);
     daemon.shutdown();
 }
 

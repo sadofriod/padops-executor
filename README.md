@@ -159,6 +159,35 @@ Success prints JSON with `ok: true`, record count, and the final chain hash and
 returns status 0. A malformed or modified chain prints the first invalid line
 and returns status 3. Empty logs are valid.
 
+## Trace IDs
+
+Every execution can carry an optional end-to-end `trace_id`: 32 lowercase
+hexadecimal characters (`^[0-9a-f]{32}$`). `exec.start` may supply one; when the
+field is omitted the daemon generates a fresh ID and returns the effective
+value in `ExecStartResult.trace_id`. A malformed value is rejected with error
+`-32024` and has no side effects. The first accepted use binds the trace to the
+script's SHA-256 in `state/traces.jsonl`; reusing the same trace for a
+different script is rejected with error `-32023` and an audit record with
+`reason: "trace_conflict"`. Retrying the same script with the same trace is
+allowed. The `trace_id` is recorded on approval, decision, execution and exit
+audit entries, in the session `meta.json`, and in approval notifications. It
+is not part of the signed approval digest.
+
+`schedule.create` accepts the same optional `trace_id` and stores it as the
+schedule's `origin_trace_id`; each scheduled firing generates its own fresh
+trace recorded in the run record, the `schedule_run` audit entry and the
+session metadata. `audit.list` accepts an optional `trace_id` filter. A
+read-only timeline for one trace is available from the CLI:
+
+```sh
+ipad-execd trace show <trace_id> [--home DIR]
+```
+
+It prints JSON with `trace_id`, matching `audit` entries, `sessions` metadata
+and `schedule_runs` records, and never modifies files or opens a network
+connection. The protocol version remains 1; the new fields are optional with
+defaults, and `hello_ok.capabilities.trace_id` advertises support to clients.
+
 ## iPad client protocol compatibility
 
 The wire contract is defined by `ipad-proto`. The daemon currently accepts

@@ -12,6 +12,10 @@ pub const E_POLICY_DENIED: i32 = -32020;
 pub const E_SIG: i32 = -32021;
 /// The approval timeout error code.
 pub const E_APPROVAL_TIMEOUT: i32 = -32022;
+/// A trace identifier conflicts with a prior script binding.
+pub const E_TRACE_CONFLICT: i32 = -32023;
+/// A trace identifier is not 32 lowercase hexadecimal characters.
+pub const E_TRACE_INVALID: i32 = -32024;
 /// The sandbox unavailable error code.
 pub const E_SANDBOX_UNAVAILABLE: i32 = -32030;
 /// The session not found error code.
@@ -70,6 +74,9 @@ pub struct Capabilities {
     /// Whether the daemon supports execution timeouts.
     #[serde(default)]
     pub exec_timeout: bool,
+    /// Whether the daemon supports end-to-end trace identifiers.
+    #[serde(default)]
+    pub trace_id: bool,
 }
 
 /// Client hello parameters.
@@ -115,6 +122,9 @@ pub struct ExecStart {
     pub timeout_ms: u64,
     /// Execution mode.
     pub mode: ExecMode,
+    /// Optional end-to-end trace identifier.
+    #[serde(default)]
+    pub trace_id: Option<String>,
 }
 
 /// Server-side recurring schedule specification.
@@ -145,6 +155,9 @@ pub struct ScheduleCreate {
     pub escalation: Vec<String>,
     /// Recurrence specification.
     pub schedule: ScheduleSpec,
+    /// Optional trace identifier for the schedule's origin.
+    #[serde(default)]
+    pub trace_id: Option<String>,
 }
 
 /// Query recent runs for a schedule.
@@ -172,6 +185,9 @@ pub struct ExecStartResult {
     pub sandbox_level: u8,
     /// Approval identifier when approval is required.
     pub approval_id: Option<String>,
+    /// Effective end-to-end trace identifier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trace_id: Option<String>,
 }
 
 /// A request for device approval.
@@ -193,6 +209,9 @@ pub struct ApprovalRequest {
     pub nonce: u64,
     /// Expiration time as a Unix timestamp.
     pub expires_at: u64,
+    /// Trace identifier associated with the pending execution, not covered by the signature.
+    #[serde(default)]
+    pub trace_id: Option<String>,
 }
 
 /// Signed approval response from a device.
